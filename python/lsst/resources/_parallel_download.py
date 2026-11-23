@@ -24,10 +24,12 @@ __all__ = ("FetchRange", "RangeNotHonoredError", "download_ranges", "split_range
 import concurrent.futures
 import os
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 
-FetchRange = Callable[[int, int], Iterable[bytes]]
-"""Return the bytes of the inclusive range ``(first, last)``, in order."""
+FetchRange = Callable[[range], Iterable[bytes]]
+"""Return the bytes at the offsets of a `range` (whose step is always 1), in
+order.
+"""
 
 
 class _StoppedError(Exception):
@@ -42,8 +44,8 @@ class RangeNotHonoredError(Exception):
     """
 
 
-def split_ranges(size: int, n: int) -> list[tuple[int, int]]:
-    """Split ``size`` bytes into ``n`` contiguous inclusive byte ranges.
+def split_ranges(size: int, n: int) -> list[range]:
+    """Split ``size`` bytes into ``n`` contiguous byte ranges.
 
     Parameters
     ----------
@@ -54,14 +56,14 @@ def split_ranges(size: int, n: int) -> list[tuple[int, int]]:
 
     Returns
     -------
-    ranges : `list` [ `tuple` [ `int`, `int` ] ]
-        Inclusive ``(first, last)`` byte offsets. All ranges have the same
-        length except the last, which also takes the remainder.
+    ranges : `list` [ `range` ]
+        Byte offsets of each range, with a step of 1. All ranges have the
+        same length except the last, which also takes the remainder.
     """
     n = min(n, size)
     part = size // n
-    ranges = [(i * part, (i + 1) * part - 1) for i in range(n)]
-    ranges[-1] = (ranges[-1][0], size - 1)
+    ranges = [range(i * part, (i + 1) * part) for i in range(n)]
+    ranges[-1] = range(ranges[-1].start, size)
     return ranges
 
 
@@ -81,12 +83,12 @@ def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
         offset += written
 
 
-def _write_range(fd: int, first: int, last: int, fetch_range: FetchRange, stop: threading.Event) -> None:
+def _write_range(fd: int, byte_range: range, fetch_range: FetchRange, stop: threading.Event) -> None:
     """Write one fetched range into ``fd`` at its offset and check its
     length, stopping early once ``stop`` is set.
     """
-    offset = first
-    chunks = iter(fetch_range(first, last))
+    offset = byte_range.start
+    chunks = iter(fetch_range(byte_range))
     try:
         for chunk in chunks:
             if stop.is_set():
@@ -97,13 +99,12 @@ def _write_range(fd: int, first: int, last: int, fetch_range: FetchRange, stop: 
         # Release the fetcher's resources (e.g. an open response) promptly.
         if (close := getattr(chunks, "close", None)) is not None:
             close()
-    expected = last - first + 1
-    received = offset - first
-    if received != expected:
-        raise ValueError(f"Byte range {first}-{last} returned {received} bytes, expected {expected}")
+    received = offset - byte_range.start
+    if received != len(byte_range):
+        raise ValueError(f"Fetching bytes {byte_range} returned {received} bytes, expected {len(byte_range)}")
 
 
-def download_ranges(path: str, size: int, n_streams: int, fetch_range: FetchRange) -> None:
+def download_ranges(path: str, size: int, ranges: Sequence[range], fetch_range: FetchRange) -> None:
     """Download ``size`` bytes into ``path`` using parallel range requests.
 
     Parameters
@@ -112,11 +113,12 @@ def download_ranges(path: str, size: int, n_streams: int, fetch_range: FetchRang
         Local file to write. Created if needed and truncated to ``size``.
     size : `int`
         Total size of the resource in bytes. Must be positive.
-    n_streams : `int`
-        Number of ranges, each fetched by its own thread.
+    ranges : `~collections.abc.Sequence` [ `range` ]
+        Byte ranges, each with a step of 1, together covering ``size`` bytes.
+        Each is fetched by its own thread. `split_ranges` makes equal ones.
     fetch_range : `FetchRange`
-        Function returning the bytes of an inclusive range. Called
-        concurrently from several threads.
+        Function returning the bytes of one range. Called concurrently from
+        several threads.
 
     Raises
     ------
@@ -133,7 +135,6 @@ def download_ranges(path: str, size: int, n_streams: int, fetch_range: FetchRang
     ranges stop at their next chunk. All threads have finished before this
     function returns or raises, so none is still writing to ``path``.
     """
-    ranges = split_ranges(size, n_streams)
     # Same permissions as open(path, "wb"); os.open defaults to 0o777.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o666)
     try:
@@ -142,7 +143,7 @@ def download_ranges(path: str, size: int, n_streams: int, fetch_range: FetchRang
         stop = threading.Event()
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as executor:
             futures = [
-                executor.submit(_write_range, fd, first, last, fetch_range, stop) for first, last in ranges
+                executor.submit(_write_range, fd, byte_range, fetch_range, stop) for byte_range in ranges
             ]
             try:
                 for future in concurrent.futures.as_completed(futures):
