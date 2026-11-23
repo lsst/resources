@@ -148,12 +148,19 @@ class HttpResourcePathConfig:
     DEFAULT_FRONTEND_PERSISTENT_CONNECTIONS: int = 2
     DEFAULT_BACKEND_PERSISTENT_CONNECTIONS: int = 0
 
+    # Default number of parallel range requests used to download a single
+    # file, and the minimum file size (bytes) for which downloads are split.
+    # The threshold matches boto3's default multipart threshold.
+    DEFAULT_DOWNLOAD_STREAMS: int = 8
+    PARALLEL_DOWNLOAD_THRESHOLD: int = 8 * 1024 * 1024
+
     # Accepted digest algorithms
     ACCEPTED_DIGESTS: list[str] = ["adler32", "md5", "sha-256", "sha-512"]
 
     def __init__(self) -> None:
         self._front_end_connections: int | None = None
         self._back_end_connections: int | None = None
+        self._download_streams: int | None = None
         self._digest_algorithm: str | None = None
         self._send_expect_on_put: bool | None = None
         self._fsspec_is_enabled: bool | None = None
@@ -204,6 +211,33 @@ class HttpResourcePathConfig:
             self._back_end_connections = default_pool_size
 
         return self._back_end_connections
+
+    @property
+    def download_streams(self) -> int:
+        """Number of parallel range requests used to download a single file.
+
+        A value of 1 disables parallel downloads.
+        """
+        if self._download_streams is not None:
+            return self._download_streams
+
+        try:
+            streams = int(os.environ.get("LSST_HTTP_DOWNLOAD_STREAMS", self.DEFAULT_DOWNLOAD_STREAMS))
+        except ValueError:
+            streams = self.DEFAULT_DOWNLOAD_STREAMS
+
+        self._download_streams = max(streams, 1)
+        return self._download_streams
+
+    @property
+    def data_session_connections(self) -> int:
+        """Number of connections to the front end server to persist in the
+        data session.
+
+        At least one per download stream, so that parallel range requests
+        for a single file do not discard pooled connections.
+        """
+        return max(self.front_end_connections, self.download_streams)
 
     @property
     def digest_algorithm(self) -> str:
@@ -648,6 +682,10 @@ class SessionStore:
     num_pools : `int`, optional
         Number of connection pools to keep: there is one pool per remote
         host.
+    front_end_connections : `int` or `None`, optional
+        Maximum number of connections to the front end server, the host of
+        the root URI of each session, to persist. If `None`, the value of
+        ``config.front_end_connections`` is used.
     backoff_min : `float`, optional
         Minimum value of the interval to compute the exponential
         backoff factor when retrying requests (seconds).
@@ -660,6 +698,7 @@ class SessionStore:
         self,
         config: HttpResourcePathConfig,
         num_pools: int = 10,
+        front_end_connections: int | None = None,
         backoff_min: float = 1.0,
         backoff_max: float = 3.0,
     ) -> None:
@@ -673,6 +712,8 @@ class SessionStore:
         # See documentation of urllib3 PoolManager class:
         # https://urllib3.readthedocs.io
         self._num_pools: int = num_pools
+
+        self._front_end_connections: int | None = front_end_connections
 
         # Minimum and maximum values of the interval to compute the exponential
         # backoff factor when retrying requests (seconds).
@@ -776,7 +817,11 @@ class SessionStore:
         )
 
         # Persist the specified number of connections to the front end server.
-        front_end_conns = self._config.front_end_connections
+        front_end_conns = (
+            self._front_end_connections
+            if self._front_end_connections is not None
+            else self._config.front_end_connections
+        )
         session.mount(
             root_uri,
             _TLSHTTPAdapter(
@@ -838,11 +883,28 @@ class SessionStore:
         return session
 
 
-def _make_session_store(config: HttpResourcePathConfig) -> SessionStore:
-    """Create a `SessionStore` configured from `HttpResourcePathConfig`."""
+def _make_session_store(
+    config: HttpResourcePathConfig, front_end_connections: int | None = None
+) -> SessionStore:
+    """Create a `SessionStore` configured from `HttpResourcePathConfig`.
+
+    Parameters
+    ----------
+    config : `HttpResourcePathConfig`
+        Configuration items shared by all instances of HttpResourcePath.
+    front_end_connections : `int` or `None`, optional
+        Maximum number of connections to the front end server to persist.
+        If `None`, the value of ``config.front_end_connections`` is used.
+
+    Returns
+    -------
+    store : `SessionStore`
+        The new session store.
+    """
     return SessionStore(
         config=config,
         num_pools=200,
+        front_end_connections=front_end_connections,
         backoff_min=config.backoff_min,
         backoff_max=config.backoff_max,
     )
@@ -915,6 +977,18 @@ class HttpResourcePath(ResourcePath):
     - LSST_HTTP_ENABLE_FSSPEC: the presence of this environment variable
         activates the usage of `fsspec` compatible file system to read
         a HTTP URL. The value of the variable is not inspected.
+
+    - LSST_HTTP_DOWNLOAD_STREAMS: number of parallel byte-range requests
+        used to download a single file of at least
+        PARALLEL_DOWNLOAD_THRESHOLD bytes (8 MiB) to a local file.
+        Default value: DEFAULT_DOWNLOAD_STREAMS (8). A value of 1 disables
+        parallel downloads; passing ``multithreaded=False`` to `as_local`
+        or `transfer_from` disables them for that call.
+        This is independent of LSST_RESOURCES_NUM_WORKERS, which sets how
+        many files bulk operations handle at once. Bulk operations such as
+        `ResourcePath.mtransfer` already use one stream per file. Reduce
+        this value when many files are downloaded concurrently by code
+        outside this package, to limit the total number of connections.
     """
 
     @staticmethod
@@ -975,7 +1049,7 @@ class HttpResourcePath(ResourcePath):
     # kind of request. Some servers close the connection when redirecting
     # the client to a back end server, for instance when serving a PUT
     # request.
-    _data_session_store = _make_session_store(_config)
+    _data_session_store = _make_session_store(_config, front_end_connections=_config.data_session_connections)
 
     # Connector used by a session pool to establish network connections to
     # remote servers. This connector is exclusively used by fsspec file system
@@ -1100,7 +1174,9 @@ class HttpResourcePath(ResourcePath):
         HttpResourcePath._data_session_store.clear()
         HttpResourcePath._config = HttpResourcePathConfig()
         HttpResourcePath._metadata_session_store = _make_session_store(HttpResourcePath._config)
-        HttpResourcePath._data_session_store = _make_session_store(HttpResourcePath._config)
+        HttpResourcePath._data_session_store = _make_session_store(
+            HttpResourcePath._config, front_end_connections=HttpResourcePath._config.data_session_connections
+        )
 
     def exists(self) -> bool:
         """Check that a remote HTTP resource exists."""

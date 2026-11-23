@@ -993,6 +993,57 @@ class HttpResourcePathConfigTestCase(unittest.TestCase):
         if self.tmpdir and self.tmpdir.isLocal:
             removeTestTempDir(self.tmpdir.ospath)
 
+    def test_download_streams(self):
+        # LSST_HTTP_DOWNLOAD_STREAMS sets the number of parallel range
+        # requests used to download a single file.
+        for env, expected in (
+            ({}, 8),
+            ({"LSST_HTTP_DOWNLOAD_STREAMS": "16"}, 16),
+            ({"LSST_HTTP_DOWNLOAD_STREAMS": "junk"}, 8),
+            ({"LSST_HTTP_DOWNLOAD_STREAMS": "0"}, 1),
+        ):
+            with self.subTest(env=env), unittest.mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(HttpResourcePathConfig().download_streams, expected)
+
+    def test_data_session_connections(self):
+        # The data session pool for the front end server must hold at least
+        # one connection per download stream.
+        env = {"LSST_HTTP_FRONTEND_PERSISTENT_CONNECTIONS": "2", "LSST_HTTP_DOWNLOAD_STREAMS": "8"}
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(HttpResourcePathConfig().data_session_connections, 8)
+        env = {"LSST_HTTP_FRONTEND_PERSISTENT_CONNECTIONS": "20", "LSST_HTTP_DOWNLOAD_STREAMS": "8"}
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(HttpResourcePathConfig().data_session_connections, 20)
+
+    def test_data_session_pool_sizes(self):
+        # Parallel range requests all go to the front end server, so its pool
+        # in the data session must hold every stream, while the back end pool
+        # keeps its own configured size.
+        env = {
+            "LSST_HTTP_FRONTEND_PERSISTENT_CONNECTIONS": "2",
+            "LSST_HTTP_BACKEND_PERSISTENT_CONNECTIONS": "3",
+            "LSST_HTTP_DOWNLOAD_STREAMS": "16",
+        }
+        front_url = "https://example.org/path/to/file"
+        back_url = "https://backend.example.org/data/file"
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            HttpResourcePath._reload_config()
+            try:
+                path = ResourcePath(front_url)
+                session = HttpResourcePath._data_session_store.get(path)
+                front_adapter = session.get_adapter(front_url)
+                back_adapter = session.get_adapter(back_url)
+                self.assertEqual(front_adapter.poolmanager.connection_pool_kw["maxsize"], 16)
+                self.assertEqual(back_adapter.poolmanager.connection_pool_kw["maxsize"], 3)
+
+                session = HttpResourcePath._metadata_session_store.get(path)
+                front_adapter = session.get_adapter(front_url)
+                self.assertEqual(front_adapter.poolmanager.connection_pool_kw["maxsize"], 2)
+            finally:
+                HttpResourcePath._data_session_store.clear()
+                HttpResourcePath._metadata_session_store.clear()
+        HttpResourcePath._reload_config()
+
     def test_send_expect_header(self):
         # Ensure environment variable LSST_HTTP_PUT_SEND_EXPECT_HEADER is
         # inspected to initialize the HttpResourcePathConfig class.
