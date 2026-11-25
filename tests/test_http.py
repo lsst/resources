@@ -17,6 +17,7 @@ import random
 import re
 import shutil
 import socket
+import ssl
 import stat
 import string
 import subprocess
@@ -1507,6 +1508,92 @@ sys.exit(0 if os.waitstatus_to_exitcode(status) == 0 and result == b"1" else 1)
         env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
         proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_tls_adapter_reuses_ssl_context(self):
+        """Ensure front-end and back-end HTTPAdapters share a cached SSLContext
+        and load CA bundles and client certificates only once without leaving
+        per-connection cert paths on urllib3 pools.
+        """
+        fe_req = requests.Request("GET", "https://example.org/path").prepare()
+        be_req = requests.Request("GET", "https://backend.example.org/path").prepare()
+
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            config = HttpResourcePathConfig()
+            store = SessionStore(config=config, num_pools=200)
+            session = store.get(self.rpath)
+            front_adapter = session.get_adapter(fe_req.url)
+            back_adapter = session.get_adapter(be_req.url)
+            ctx1 = front_adapter.poolmanager.connection_pool_kw.get("ssl_context")
+            ctx2 = back_adapter.poolmanager.connection_pool_kw.get("ssl_context")
+            self.assertIsInstance(ctx1, ssl.SSLContext)
+            self.assertIs(ctx1, ctx2)
+            with unittest.mock.patch.object(
+                ctx1, "load_verify_locations", wraps=ctx1.load_verify_locations
+            ) as mock_load:
+                fe_pool = front_adapter.get_connection_with_tls_context(
+                    fe_req, verify=session.verify, cert=session.cert
+                )
+                front_adapter.cert_verify(fe_pool, fe_req.url, session.verify, session.cert)
+                be_pool = back_adapter.get_connection_with_tls_context(
+                    be_req, verify=session.verify, cert=session.cert
+                )
+                back_adapter.cert_verify(be_pool, be_req.url, session.verify, session.cert)
+                self.assertEqual(mock_load.call_count, 1)
+                for pool in (fe_pool, be_pool):
+                    self.assertIs(pool.conn_kw.get("ssl_context"), ctx1)
+                    self.assertIsNone(pool.ca_certs)
+                    self.assertIsNone(pool.ca_cert_dir)
+            session.close()
+
+        # Verify custom CA bundle and X.509 client cert/key are loaded once
+        # into the shared SSLContext and stripped from pool kwargs.
+        with tempfile.NamedTemporaryFile(mode="wt", dir=self.tmpdir.ospath, delete=False) as f:
+            f.write("CA BUNDLE")
+            ca_bundle = f.name
+        with tempfile.NamedTemporaryFile(mode="wt", dir=self.tmpdir.ospath, delete=False) as f:
+            f.write("CLIENT CERT")
+            client_cert = f.name
+        with tempfile.NamedTemporaryFile(mode="wt", dir=self.tmpdir.ospath, delete=False) as f:
+            f.write("CLIENT KEY")
+            client_key = f.name
+        os.chmod(client_key, stat.S_IRUSR)
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {
+                "LSST_HTTP_CACERT_BUNDLE": ca_bundle,
+                "LSST_HTTP_AUTH_CLIENT_CERT": client_cert,
+                "LSST_HTTP_AUTH_CLIENT_KEY": client_key,
+            },
+            clear=True,
+        ):
+            config = HttpResourcePathConfig()
+            store = SessionStore(config=config, num_pools=200)
+            session = store.get(self.rpath)
+            front_adapter = session.get_adapter(fe_req.url)
+            back_adapter = session.get_adapter(be_req.url)
+            ctx = front_adapter.poolmanager.connection_pool_kw.get("ssl_context")
+            with (
+                unittest.mock.patch.object(ctx, "load_verify_locations") as mock_ca,
+                unittest.mock.patch.object(ctx, "load_cert_chain") as mock_cert,
+            ):
+                fe_pool = front_adapter.get_connection_with_tls_context(
+                    fe_req, verify=session.verify, cert=session.cert
+                )
+                front_adapter.cert_verify(fe_pool, fe_req.url, session.verify, session.cert)
+                be_pool = back_adapter.get_connection_with_tls_context(
+                    be_req, verify=session.verify, cert=session.cert
+                )
+                back_adapter.cert_verify(be_pool, be_req.url, session.verify, session.cert)
+                mock_ca.assert_called_once_with(cafile=ca_bundle)
+                mock_cert.assert_called_once_with(certfile=client_cert, keyfile=client_key)
+                for pool in (fe_pool, be_pool):
+                    self.assertIs(pool.conn_kw.get("ssl_context"), ctx)
+                    self.assertIsNone(pool.ca_certs)
+                    self.assertIsNone(pool.ca_cert_dir)
+                    self.assertIsNone(pool.cert_file)
+                    self.assertIsNone(pool.key_file)
+            session.close()
 
 
 class TestContentRange(unittest.TestCase):
