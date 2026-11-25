@@ -74,7 +74,11 @@ class HttpReadResourceHandle(BaseResourceHandle[bytes]):
         size: int | None = None,
     ) -> None:
         super().__init__(mode, log, uri, newline=newline)
+        self._http_uri = uri
         self._url = uri.geturl()
+        self._frontend_url = _dav_to_http(self._url)
+        self._backend_url = self._frontend_url
+        self._etag: str | None = None
         self._session = uri.data_session
 
         if timeout is None:
@@ -192,24 +196,69 @@ class HttpReadResourceHandle(BaseResourceHandle[bytes]):
         # the bytes can be uncompressed.
 
         end_pos = self._current_position + (size - 1) if size >= 0 else ""
-        headers = {"Range": f"bytes={self._current_position}-{end_pos}", "Accept-Encoding": "identity"}
+        base_headers = {"Range": f"bytes={self._current_position}-{end_pos}", "Accept-Encoding": "identity"}
+        range_resp: requests.Response | None = None
+        if self._backend_url != self._frontend_url:
+            headers = dict(base_headers)
+            if self._etag is not None:
+                headers["If-Match"] = self._etag
+            # Direct GETs to a cached back-end URL intentionally retain session
+            # authentication (e.g. BearerTokenAuth), matching davs'
+            # TokenAuthorizer for storage servers that authorize data nodes via
+            # Bearer headers.
+            with time_this(
+                self._log, msg="Read from remote resource %s using headers %s", args=(self._url, headers)
+            ):
+                with self._session as session:
+                    try:
+                        range_resp = session.get(
+                            self._backend_url, stream=False, timeout=self._timeout, headers=headers
+                        )
+                    except requests.RequestException:
+                        range_resp = None
 
-        with time_this(
-            self._log, msg="Read from remote resource %s using headers %s", args=(self._url, headers)
+            if range_resp is None or (
+                not (200 <= range_resp.status_code < 300)
+                and range_resp.status_code != requests.codes.range_not_satisfiable
+            ):
+                self._log.debug("Cached back-end read failed for %s; retrying via front end", self._url)
+                self._backend_url = self._frontend_url
+                self._etag = None
+                range_resp = None
+
+        if range_resp is None:
+            with time_this(
+                self._log, msg="Read from remote resource %s using headers %s", args=(self._url, base_headers)
+            ):
+                with self._session as session:
+                    front_resp = session.get(
+                        self._frontend_url, stream=False, timeout=self._timeout, headers=base_headers
+                    )
+            range_resp = front_resp
+
+        # dCache doors redirect each GET to a single-use pool mover (closed via
+        # Connection: close), so subsequent range reads must go back through
+        # the door rather than reusing the pool URL. This remains needed even
+        # if WebDAV is dropped from https, since macaroon-signed dCache https
+        # download URLs still redirect to single-use pool movers.
+        if (
+            range_resp.status_code == requests.codes.partial
+            and range_resp.url
+            and range_resp.url != self._frontend_url
+            and self._http_uri.server != "dcache"
         ):
-            with self._session as session:
-                resp = session.get(
-                    _dav_to_http(self._url), stream=False, timeout=self._timeout, headers=headers
-                )
+            self._backend_url = range_resp.url
+            etag = range_resp.headers.get("ETag")
+            self._etag = etag if etag and not etag.lstrip().startswith("W/") else None
 
-        if resp.status_code == requests.codes.range_not_satisfiable:
+        if range_resp.status_code == requests.codes.range_not_satisfiable:
             # Must have run off the end of the file. A standard file handle
             # will treat this as EOF so be consistent with that. Do not change
             # the current position.
             self._eof = True
             return b""
 
-        if (code := resp.status_code) not in (requests.codes.ok, requests.codes.partial):
+        if (code := range_resp.status_code) not in (requests.codes.ok, requests.codes.partial):
             raise FileNotFoundError(
                 f"Unable to read resource {self._url}, or bytes are out of range; status code: {code}"
             )
@@ -217,8 +266,8 @@ class HttpReadResourceHandle(BaseResourceHandle[bytes]):
         # The response header should tell us the total number of bytes
         # in the file and also the current position we have got to in the
         # server.
-        if "Content-Range" in resp.headers:
-            content_range = parse_content_range_header(resp.headers["Content-Range"])
+        if "Content-Range" in range_resp.headers:
+            content_range = parse_content_range_header(range_resp.headers["Content-Range"])
             if content_range.total is not None:
                 # Store in case we need this later.
                 self._total_size = content_range.total
@@ -232,12 +281,12 @@ class HttpReadResourceHandle(BaseResourceHandle[bytes]):
         # Try to guess that we overran the end. This will not help if we
         # read exactly the number of bytes to get us to the end and so we
         # will need to do one more read and get a 416.
-        len_content = len(resp.content)
+        len_content = len(range_resp.content)
         if len_content < size:
             self._eof = True
 
         self._current_position += len_content
-        return resp.content
+        return range_resp.content
 
 
 class ContentRange(NamedTuple):

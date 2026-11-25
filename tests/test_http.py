@@ -19,6 +19,8 @@ import shutil
 import socket
 import stat
 import string
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -242,6 +244,185 @@ class GenericHttpTestCase(GenericTestCase, unittest.TestCase):
             if call.request.method == "GET" and call.request.headers.get("Range") == "bytes=0-0"
         ]
         self.assertEqual(len(probes), 1)
+
+    @responses.activate
+    def test_range_read_backend_caching_and_fallback(self):
+        """Range reads should cache non-dCache redirected back-end URLs with
+        If-Match when an ETag is provided, fall back to the front-end URL if
+        the cached back-end URL fails, and never cache redirects for dCache.
+        """
+        _get_dav_and_server_headers.cache_clear()
+        fe_root = "http://webdav.test/"
+        fe_url = "http://webdav.test/file.dat"
+        be_url_1 = "http://storage1.test/file.dat?token=1"
+        be_url_2 = "http://storage2.test/file.dat?token=2"
+        body = b"0123456789abcdef"
+
+        responses.add(
+            responses.OPTIONS,
+            fe_root,
+            status=200,
+            headers={"DAV": "1, 2", "Server": "XrootD/v5.7.1"},
+        )
+        responses.add(
+            responses.HEAD,
+            fe_url,
+            status=200,
+            headers={"Accept-Ranges": "bytes", "Content-Length": str(len(body))},
+        )
+        # First range read redirects from FE to BE1 and returns an ETag.
+        responses.add(
+            responses.GET,
+            fe_url,
+            status=307,
+            headers={"Location": be_url_1},
+        )
+        responses.add(
+            responses.GET,
+            be_url_1,
+            status=206,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes 0-3/{len(body)}",
+                "ETag": '"etag-v1"',
+            },
+            body=body[0:4],
+        )
+        # Second range read goes directly to BE1 with If-Match.
+        responses.add(
+            responses.GET,
+            be_url_1,
+            status=206,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes 4-7/{len(body)}",
+                "ETag": '"etag-v1"',
+            },
+            body=body[4:8],
+            match=[responses.matchers.header_matcher({"If-Match": '"etag-v1"'})],
+        )
+        # Third range read against BE1 fails with 410 Gone (non-2xx/non-416),
+        # triggering fallback to FE -> redirect to BE2 with a weak ETag.
+        responses.add(responses.GET, be_url_1, status=410)
+        responses.add(
+            responses.GET,
+            fe_url,
+            status=307,
+            headers={"Location": be_url_2},
+        )
+        responses.add(
+            responses.GET,
+            be_url_2,
+            status=206,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes 8-11/{len(body)}",
+                "ETag": 'W/"weak-etag"',
+            },
+            body=body[8:12],
+        )
+        # Fourth range read goes directly to BE2 without If-Match because weak
+        # ETags fail strong comparison and must not be cached.
+        responses.add(
+            responses.GET,
+            be_url_2,
+            status=206,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes 12-15/{len(body)}",
+            },
+            body=body[12:16],
+        )
+        # Fifth range read past EOF receives 416 without triggering fallback.
+        responses.add(responses.GET, be_url_2, status=416)
+
+        rpath = ResourcePath(fe_url)
+        with self.assertLogs("lsst.resources.http", level="DEBUG") as cm:
+            with rpath.open("rb") as handle:
+                self.assertEqual(handle.read(4), b"0123")
+                self.assertEqual(handle.read(4), b"4567")
+                self.assertEqual(handle.read(4), b"89ab")
+                self.assertEqual(handle.read(4), b"cdef")
+                handle.seek(len(body))
+                self.assertEqual(handle.read(4), b"")
+
+        # Ensure debug log messages log the front-end URL and do not leak
+        # back-end redirect query tokens.
+        for msg in cm.output:
+            self.assertNotIn("token=1", msg)
+            self.assertNotIn("token=2", msg)
+
+        gets = [call.request for call in responses.calls if call.request.method == "GET"]
+        self.assertEqual(
+            [req.url for req in gets],
+            [fe_url, be_url_1, be_url_1, be_url_1, fe_url, be_url_2, be_url_2, be_url_2],
+        )
+        self.assertEqual(gets[2].headers.get("If-Match"), '"etag-v1"')
+        self.assertNotIn("If-Match", gets[6].headers)
+
+        # Verify non-redirecting plain HTTP range reads do not evaluate
+        # uri.server or issue an extra OPTIONS probe during read().
+        plain_url = "http://plain.test/data.bin"
+        responses.add(
+            responses.GET,
+            plain_url,
+            status=206,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes 0-3/{len(body)}",
+            },
+            body=body[0:4],
+        )
+        plain_path = ResourcePath(plain_url)
+        assert isinstance(plain_path, HttpResourcePath)
+        with unittest.mock.patch.object(
+            HttpResourcePath, "server", new_callable=unittest.mock.PropertyMock
+        ) as mock_server:
+            mock_server.side_effect = AssertionError("server property should not be accessed")
+            plain_handle = HttpReadResourceHandle(
+                "rb", lsst.resources.http.log, plain_path, timeout=(10.0, 10.0), size=len(body)
+            )
+            self.assertEqual(plain_handle.read(4), b"0123")
+
+        # Verify dCache servers do not cache the redirected back-end URL.
+        _get_dav_and_server_headers.cache_clear()
+        dcache_root = "http://dcache.test/"
+        dcache_url = "http://dcache.test/file.dat"
+        dcache_pool = "http://pool1.dcache.test/file.dat"
+        responses.add(
+            responses.OPTIONS,
+            dcache_root,
+            status=200,
+            headers={"DAV": "1, 2", "Server": "dCache/9.2.4"},
+        )
+        responses.add(
+            responses.HEAD,
+            dcache_url,
+            status=200,
+            headers={"Accept-Ranges": "bytes", "Content-Length": str(len(body))},
+        )
+        for start, end in ((0, 4), (4, 8)):
+            responses.add(
+                responses.GET,
+                dcache_url,
+                status=307,
+                headers={"Location": dcache_pool},
+            )
+            responses.add(
+                responses.GET,
+                dcache_pool,
+                status=206,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes {start}-{end - 1}/{len(body)}",
+                },
+                body=body[start:end],
+            )
+
+        dcache_path = ResourcePath(dcache_url)
+        with dcache_path.open("rb") as handle:
+            self.assertEqual(handle.read(4), b"0123")
+            self.assertEqual(handle.read(4), b"4567")
 
 
 class HttpReadWriteWebdavTestCase(GenericReadWriteTestCase, unittest.TestCase):
@@ -1256,6 +1437,76 @@ class SessionStoreTestCase(unittest.TestCase):
         # root URIs (including port numbers) are equal
         for u in (f"{root_url_with_port}", f"{root_url_with_port}/path/to/file"):
             self.assertEqual(session, store.get(ResourcePath(u)))
+
+    def test_session_wrapper_context_manager(self):
+        """Ensure using data_session or metadata_session as a context manager
+        does not close the underlying cached requests.Session.
+        """
+        rpath = ResourcePath("https://example.org/path/to/file")
+        with unittest.mock.patch.object(
+            rpath.data_session._session, "close", wraps=rpath.data_session._session.close
+        ) as mock_close:
+            with rpath.data_session as session:
+                self.assertIsNotNone(session)
+            mock_close.assert_not_called()
+        rpath._clear_sessions()
+
+    @unittest.skipUnless(hasattr(os, "fork"), "Requires os.fork")
+    def test_session_store_fork_safety(self):
+        """Ensure forked child processes do not reuse parent requests.Session
+        instances on either fresh or inherited HttpResourcePath objects.
+        """
+        # Run os.fork() in a fresh single-threaded subprocess so background
+        # server threads in this test suite do not trigger fork warnings.
+        script = """
+import os
+import sys
+from lsst.resources import ResourcePath
+from lsst.resources.http import HttpResourcePathConfig, SessionStore
+
+inherited_path = ResourcePath("https://example.org/inherited")
+parent_pid = os.getpid()
+inherited_path.data_session._session._creator_pid = parent_pid
+inherited_path.metadata_session._session._creator_pid = parent_pid
+
+config = HttpResourcePathConfig()
+standalone_store = SessionStore(config=config)
+standalone_store.get(inherited_path)._creator_pid = parent_pid
+
+read_fd, write_fd = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(read_fd)
+    try:
+        fresh_path = ResourcePath("https://example.org/fresh")
+        fresh_data = fresh_path.data_session._session
+        fresh_meta = fresh_path.metadata_session._session
+        child_inherited_data = inherited_path.data_session._session
+        child_inherited_meta = inherited_path.metadata_session._session
+        child_store_session = standalone_store.get(fresh_path)
+        ok = (
+            getattr(fresh_data, "_creator_pid", None) is None
+            and getattr(fresh_meta, "_creator_pid", None) is None
+            and child_inherited_data is fresh_data
+            and child_inherited_meta is fresh_meta
+            and getattr(child_store_session, "_creator_pid", None) is None
+        )
+        os.write(write_fd, b"1" if ok else b"0")
+    finally:
+        os.close(write_fd)
+        os._exit(0)
+
+os.close(write_fd)
+result = os.read(read_fd, 1)
+os.close(read_fd)
+_, status = os.waitpid(pid, 0)
+inherited_path._clear_sessions()
+standalone_store.clear()
+sys.exit(0 if os.waitstatus_to_exitcode(status) == 0 and result == b"1" else 1)
+"""
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+        proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
 
 class TestContentRange(unittest.TestCase):

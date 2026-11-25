@@ -562,6 +562,10 @@ class SessionStore:
         self._backoff_min: float = backoff_min
         self._backoff_max: float = backoff_max if backoff_max > backoff_min else backoff_min + 1.0
 
+        # Process ID that initialized the currently cached sessions, used to
+        # discard sessions inherited across os.fork().
+        self._pid: int = os.getpid()
+
     def clear(self) -> None:
         """Destroy all previously created sessions and attempt to close
         underlying idle network connections.
@@ -595,6 +599,10 @@ class SessionStore:
         Note that "https://www.example.org" and "https://www.example.org:12345"
         will have different sessions since the port number is not identical.
         """
+        if self._pid != (pid := os.getpid()):
+            self.clear()
+            self._pid = pid
+
         root_uri = str(rpath.root_uri())
         if root_uri not in self._sessions:
             # We don't have yet a session for this endpoint: create a new one.
@@ -846,11 +854,6 @@ class HttpResourcePath(ResourcePath):
         backoff_max=_config.backoff_max,
     )
 
-    # Process ID which created the session stores above. We need to store this
-    # to replace sessions created by a parent process and inherited by a
-    # child process after a fork, to avoid confusing the SSL layer.
-    _pid: int = -1
-
     # Connector used by a session pool to establish network connections to
     # remote servers. This connector is exclusively used by fsspec file system
     # and is shared by all instances of this class.
@@ -864,39 +867,25 @@ class HttpResourcePath(ResourcePath):
         """Client session to send requests which do not require upload or
         download of data, i.e. mostly metadata requests.
         """
-        session = None
-        if hasattr(self, "_metadata_session"):
-            if HttpResourcePath._pid == os.getpid():
-                session = self._metadata_session
-            else:
-                # The metadata session we have in cache was likely created by
-                # a parent process. Discard all the sessions in that store.
-                self._metadata_session_store.clear()
-
-        # Retrieve a new metadata session.
-        if session is None:
-            HttpResourcePath._pid = os.getpid()
+        pid = os.getpid()
+        if getattr(self, "_metadata_session_pid", -1) == pid and hasattr(self, "_metadata_session"):
+            session = self._metadata_session
+        else:
             session = self._metadata_session_store.get(self)
             self._metadata_session: requests.Session = session
+            self._metadata_session_pid: int = pid
         return _SessionWrapper(session, extra_headers=self._extra_headers)
 
     @property
     def data_session(self) -> _SessionWrapper:
         """Client session for uploading and downloading data."""
-        session = None
-        if hasattr(self, "_data_session"):
-            if HttpResourcePath._pid == os.getpid():
-                session = self._data_session
-            else:
-                # The data session we have in cache was likely created by
-                # a parent process. Discard all the sessions in that store.
-                self._data_session_store.clear()
-
-        # Retrieve a new data session.
-        if session is None:
-            HttpResourcePath._pid = os.getpid()
+        pid = os.getpid()
+        if getattr(self, "_data_session_pid", -1) == pid and hasattr(self, "_data_session"):
+            session = self._data_session
+        else:
             session = self._data_session_store.get(self)
             self._data_session: requests.Session = session
+            self._data_session_pid: int = pid
         return _SessionWrapper(session, extra_headers=self._extra_headers)
 
     def _clear_sessions(self) -> None:
@@ -907,11 +896,9 @@ class HttpResourcePath(ResourcePath):
         self._metadata_session_store.clear()
         self._data_session_store.clear()
 
-        if hasattr(self, "_metadata_session"):
-            delattr(self, "_metadata_session")
-
-        if hasattr(self, "_data_session"):
-            delattr(self, "_data_session")
+        for attr in ("_metadata_session", "_metadata_session_pid", "_data_session", "_data_session_pid"):
+            if hasattr(self, attr):
+                delattr(self, attr)
 
     def _init_server_properties(self) -> None:
         """Initialize instance variables '_is_webdav' and '_server' by
@@ -1197,23 +1184,22 @@ class HttpResourcePath(ResourcePath):
             The number of bytes to read. Negative or omitted indicates
             that all data should be read.
         """
-        # Use the data session as a context manager to ensure that the
-        # network connections to both the front end and back end servers are
-        # closed after downloading the data.
+        # Use the response as a context manager to ensure that streaming
+        # responses release their connection back to the pool once read.
         log.debug("Reading from remote resource: %s", self.geturl())
         stream = size > 0
         with self.data_session as session:
             with time_this(log, msg="GET %s", args=(self,)):
-                resp = session.get(self.geturl(), stream=stream, timeout=self._config.timeout)
-
-            if resp.status_code != requests.codes.ok:  # 200
-                raise FileNotFoundError(
-                    f"Unable to read resource {self}; status: {resp.status_code} {resp.reason}"
-                )
-            if not stream:
-                return resp.content
-            else:
-                return next(resp.iter_content(chunk_size=size))
+                with session.get(self.geturl(), stream=stream, timeout=self._config.timeout) as resp:
+                    if resp.status_code != requests.codes.ok:  # 200
+                        raise FileNotFoundError(
+                            f"Unable to read resource {self}; status: {resp.status_code} {resp.reason}"
+                        )
+                    if not stream:
+                        data = resp.content
+                    else:
+                        data = next(resp.iter_content(chunk_size=size))
+        return data
 
     def write(self, data: bytes, overwrite: bool = True) -> None:
         """Write the supplied bytes to the new resource.
@@ -1591,16 +1577,10 @@ class HttpResourcePath(ResourcePath):
             A URI to a local POSIX file corresponding to a local temporary
             downloaded copy of the resource.
         """
-        # Use the session as a context manager to ensure that connections
-        # to both the front end and back end servers are closed after the
-        # download operation is finished.
+        # Use the response as a context manager to ensure that the streaming
+        # connection is released back to the pool as soon as the download
+        # operation is finished.
         with self.data_session as session:
-            resp = session.get(self.geturl(), stream=True, timeout=self._config.timeout)
-            if resp.status_code != requests.codes.ok:
-                raise FileNotFoundError(
-                    f"Unable to download resource {self}; status: {resp.status_code} {resp.reason}"
-                )
-
             if tmpdir is None:
                 temp_dir, buffer_size = self._config.tmpdir_buffersize
                 tmpdir = ResourcePath(temp_dir, forceDirectory=True)
@@ -1610,32 +1590,38 @@ class HttpResourcePath(ResourcePath):
             with ResourcePath.temporary_uri(
                 suffix=self.getExtension(), prefix=tmpdir, delete=True
             ) as tmp_uri:
-                expected_length = int(resp.headers.get("Content-Length", "-1"))
-                with time_this(
-                    log,
-                    msg="GET %s [length=%d] to local file %s [chunk_size=%d]",
-                    args=(self, expected_length, tmp_uri, buffer_size),
-                    mem_usage=self._config.collect_memory_usage,
-                    mem_unit=u.mebibyte,
-                ):
-                    content_length = 0
-                    with open(tmp_uri.ospath, "wb", buffering=buffer_size) as tmpFile:
-                        for chunk in resp.iter_content(chunk_size=buffer_size):
-                            tmpFile.write(chunk)
-                            content_length += len(chunk)
+                with session.get(self.geturl(), stream=True, timeout=self._config.timeout) as resp:
+                    if resp.status_code != requests.codes.ok:
+                        raise FileNotFoundError(
+                            f"Unable to download resource {self}; status: {resp.status_code} {resp.reason}"
+                        )
 
-                # Check that the expected and actual content lengths match.
-                # Perform this check only when the contents of the file was not
-                # encoded by the server.
-                if (
-                    "Content-Encoding" not in resp.headers
-                    and expected_length >= 0
-                    and expected_length != content_length
-                ):
-                    raise ValueError(
-                        f"Size of downloaded file does not match value in Content-Length header for {self}: "
-                        f"expecting {expected_length} and got {content_length} bytes"
-                    )
+                    expected_length = int(resp.headers.get("Content-Length", "-1"))
+                    with time_this(
+                        log,
+                        msg="GET %s [length=%d] to local file %s [chunk_size=%d]",
+                        args=(self, expected_length, tmp_uri, buffer_size),
+                        mem_usage=self._config.collect_memory_usage,
+                        mem_unit=u.mebibyte,
+                    ):
+                        content_length = 0
+                        with open(tmp_uri.ospath, "wb", buffering=buffer_size) as tmpFile:
+                            for chunk in resp.iter_content(chunk_size=buffer_size):
+                                tmpFile.write(chunk)
+                                content_length += len(chunk)
+
+                    # Check that the expected and actual content lengths match.
+                    # Perform this check only when the contents of the file
+                    # was not encoded by the server.
+                    if (
+                        "Content-Encoding" not in resp.headers
+                        and expected_length >= 0
+                        and expected_length != content_length
+                    ):
+                        raise ValueError(
+                            "Size of downloaded file does not match value in Content-Length header "
+                            f"for {self}: expecting {expected_length} and got {content_length} bytes"
+                        )
 
                 yield tmp_uri
 
@@ -2343,7 +2329,6 @@ class _SessionWrapper(contextlib.AbstractContextManager):
         self._extra_headers = extra_headers
 
     def __enter__(self) -> _SessionWrapper:
-        self._session.__enter__()
         return self
 
     def __exit__(
@@ -2352,7 +2337,7 @@ class _SessionWrapper(contextlib.AbstractContextManager):
         exc_value: Any,
         traceback: Any,
     ) -> None:
-        return self._session.__exit__(exc_type, exc_value, traceback)
+        return None
 
     def get(
         self,
@@ -2417,3 +2402,17 @@ class _SessionWrapper(contextlib.AbstractContextManager):
             headers = headers | self._extra_headers
 
         return headers
+
+
+def _reset_http_sessions_after_fork() -> None:
+    """Clear inherited HTTP session pools in forked child processes."""
+    pid = os.getpid()
+    HttpResourcePath._metadata_session_store.clear()
+    HttpResourcePath._metadata_session_store._pid = pid
+    HttpResourcePath._data_session_store.clear()
+    HttpResourcePath._data_session_store._pid = pid
+    HttpResourcePath._tcp_connector = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_http_sessions_after_fork)
