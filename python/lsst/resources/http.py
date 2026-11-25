@@ -146,7 +146,7 @@ class HttpResourcePathConfig:
     # Default number of connections to persist with both the front end and
     # back end servers.
     DEFAULT_FRONTEND_PERSISTENT_CONNECTIONS: int = 2
-    DEFAULT_BACKEND_PERSISTENT_CONNECTIONS: int = 1
+    DEFAULT_BACKEND_PERSISTENT_CONNECTIONS: int = 0
 
     # Accepted digest algorithms
     ACCEPTED_DIGESTS: list[str] = ["adler32", "md5", "sha-256", "sha-512"]
@@ -194,7 +194,7 @@ class HttpResourcePathConfig:
         if self._back_end_connections is not None:
             return self._back_end_connections
 
-        default_pool_size = max(_get_num_workers(), self.DEFAULT_FRONTEND_PERSISTENT_CONNECTIONS)
+        default_pool_size = self.DEFAULT_BACKEND_PERSISTENT_CONNECTIONS
 
         try:
             self._back_end_connections = int(
@@ -523,12 +523,16 @@ class _TLSHTTPAdapter(HTTPAdapter):
     connection pools and loads CA/client certificates once per configuration.
     """
 
+    __attrs__ = [*HTTPAdapter.__attrs__, "_close_connection"]
+
     def __init__(
         self,
         *args: Any,
         config: HttpResourcePathConfig | None = None,
+        close_connection: bool = False,
         **kwargs: Any,
     ) -> None:
+        self._close_connection = close_connection
         if config is not None:
             with config._adapter_tls_lock:
                 if config._adapter_ssl_context is None:
@@ -629,6 +633,10 @@ class _TLSHTTPAdapter(HTTPAdapter):
         # on the pool and trigger per-connection reloads in urllib3.
         self._ensure_tls_context(verify, cert)
 
+    def add_headers(self, request: requests.PreparedRequest, **kwargs: Any) -> None:
+        if getattr(self, "_close_connection", False):
+            request.headers["Connection"] = "close"
+
 
 class SessionStore:
     """Cache a reusable HTTP client session per endpoint.
@@ -640,9 +648,6 @@ class SessionStore:
     num_pools : `int`, optional
         Number of connection pools to keep: there is one pool per remote
         host.
-    max_persistent_connections : `int`, optional
-        Maximum number of connections per remote host to persist in each
-        connection pool.
     backoff_min : `float`, optional
         Minimum value of the interval to compute the exponential
         backoff factor when retrying requests (seconds).
@@ -655,7 +660,6 @@ class SessionStore:
         self,
         config: HttpResourcePathConfig,
         num_pools: int = 10,
-        max_persistent_connections: int = 1,
         backoff_min: float = 1.0,
         backoff_max: float = 3.0,
     ) -> None:
@@ -669,10 +673,6 @@ class SessionStore:
         # See documentation of urllib3 PoolManager class:
         # https://urllib3.readthedocs.io
         self._num_pools: int = num_pools
-
-        # See urllib3 Advanced Usage documentation:
-        # https://urllib3.readthedocs.io/en/stable/advanced-usage.html
-        self._max_persistent_connections: int = max_persistent_connections
 
         # Minimum and maximum values of the interval to compute the exponential
         # backoff factor when retrying requests (seconds).
@@ -776,29 +776,35 @@ class SessionStore:
         )
 
         # Persist the specified number of connections to the front end server.
+        front_end_conns = self._config.front_end_connections
         session.mount(
             root_uri,
             _TLSHTTPAdapter(
                 pool_connections=self._num_pools,
-                pool_maxsize=self._max_persistent_connections,
+                pool_maxsize=max(1, front_end_conns),
                 pool_block=False,
                 max_retries=retries,
                 config=self._config,
+                close_connection=(front_end_conns <= 0),
             ),
         )
 
-        # Do not persist the connections to back end servers which may vary
-        # from request to request. Systematically persisting connections to
-        # those servers may exhaust their capabilities when there are thousands
-        # of simultaneous clients.
+        # By default (back_end_connections == 0), do not persist connections
+        # to back end servers which may vary from request to request and can
+        # be exhausted under thousands of simultaneous clients unless
+        # explicitly enabled via LSST_HTTP_BACKEND_PERSISTENT_CONNECTIONS.
+        # Send Connection: close to prevent reuse and floor pool_maxsize at 1
+        # because urllib3's LifoQueue(maxsize=0) creates an unbounded queue.
+        back_end_conns = self._config.back_end_connections
         session.mount(
             f"{rpath.scheme}://",
             _TLSHTTPAdapter(
                 pool_connections=self._num_pools,
-                pool_maxsize=0,
+                pool_maxsize=max(1, back_end_conns),
                 pool_block=False,
                 max_retries=retries,
                 config=self._config,
+                close_connection=(back_end_conns <= 0),
             ),
         )
 
@@ -830,6 +836,16 @@ class SessionStore:
             "LSST_HTTP_AUTH_CLIENT_KEY) are initialized. Client authentication is disabled."
         )
         return session
+
+
+def _make_session_store(config: HttpResourcePathConfig) -> SessionStore:
+    """Create a `SessionStore` configured from `HttpResourcePathConfig`."""
+    return SessionStore(
+        config=config,
+        num_pools=200,
+        backoff_min=config.backoff_min,
+        backoff_max=config.backoff_max,
+    )
 
 
 class ActivityCaveat(enum.Enum):
@@ -950,13 +966,7 @@ class HttpResourcePath(ResourcePath):
     # interactions are typically served by the front end servers. We want to
     # keep the connection to the front end servers open, to reduce the cost
     # associated to TCP and TLS handshaking for each new request.
-    _metadata_session_store = SessionStore(
-        config=_config,
-        num_pools=5,
-        max_persistent_connections=_config.front_end_connections,
-        backoff_min=_config.backoff_min,
-        backoff_max=_config.backoff_max,
-    )
+    _metadata_session_store = _make_session_store(_config)
 
     # The data session is used for interaction with the front end servers which
     # typically redirect to the back end servers for serving our PUT and GET
@@ -965,13 +975,7 @@ class HttpResourcePath(ResourcePath):
     # kind of request. Some servers close the connection when redirecting
     # the client to a back end server, for instance when serving a PUT
     # request.
-    _data_session_store = SessionStore(
-        config=_config,
-        num_pools=25,
-        max_persistent_connections=_config.back_end_connections,
-        backoff_min=_config.backoff_min,
-        backoff_max=_config.backoff_max,
-    )
+    _data_session_store = _make_session_store(_config)
 
     # Connector used by a session pool to establish network connections to
     # remote servers. This connector is exclusively used by fsspec file system
@@ -1092,7 +1096,11 @@ class HttpResourcePath(ResourcePath):
 
         This is an internal method mainly intended for tests.
         """
+        HttpResourcePath._metadata_session_store.clear()
+        HttpResourcePath._data_session_store.clear()
         HttpResourcePath._config = HttpResourcePathConfig()
+        HttpResourcePath._metadata_session_store = _make_session_store(HttpResourcePath._config)
+        HttpResourcePath._data_session_store = _make_session_store(HttpResourcePath._config)
 
     def exists(self) -> bool:
         """Check that a remote HTTP resource exists."""
