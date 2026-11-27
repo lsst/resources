@@ -1948,7 +1948,7 @@ class DavClient:
 
     def move(
         self, source_url: str, destination_url: str, overwrite: bool = False, retry: bool = False
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         """Send a webDAV MOVE request and return the response unmodified.
 
         Parameters
@@ -2591,7 +2591,7 @@ class DavClient:
         """
         raise NotImplementedError(f"URL signing is not supported by server for {self}")
 
-    def _get_response_header(self, resp: HTTPResponse, method: str, header: str) -> str:
+    def _get_response_header(self, resp: BaseHTTPResponse, method: str, header: str) -> str:
         """Return the value of response header `header` that is expected to be
         present in the HTTP response `resp`.
 
@@ -3344,19 +3344,7 @@ class DavClientDCache(DavClientURLSigner):
             backend_headers.update(range_headers)
             backend_headers.update({"Connection": "close"})
 
-<<<<<<< HEAD
-        redirect_url = redirect_location("GET (with 'Range' header)", url, resp)
-        _, resp = self.get(redirect_url, headers=backend_headers, redirect=True)
-        match resp.status:
-            case HTTPStatus.PARTIAL_CONTENT:
-                # Return the door URL so that subsequent requests (if any)
-                # go through the dCache door instead first of going directly to
-                # the pool since we asked the mover to be stopped.
-                return url, resp.data
-            case _:
-                raise unexpected_status_error("GET (with 'Range' header)", redirect_url, resp)
-=======
-            redirect_url = self._get_response_header(resp, "GET", "Location")
+            redirect_url = redirect_location("GET (with 'Range' header)", url, resp)
             _, resp = self.get(redirect_url, headers=backend_headers, redirect=True)
             match resp.status:
                 case HTTPStatus.PARTIAL_CONTENT:
@@ -3385,7 +3373,6 @@ class DavClientDCache(DavClientURLSigner):
             f"""Could not get a satisfactory response to request GET {redact_url(url)} with header """
             f"""'Range: {range_headers.get("Range")}' after {retry_policy.max_attempts} attempts"""
         )
->>>>>>> 6467826 (Implement retry strategy for unexpected server responses)
 
     @override
     def exists(self, url: str) -> bool:
