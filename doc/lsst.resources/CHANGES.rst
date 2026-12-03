@@ -1,3 +1,22 @@
+Resources 30.0.13 (2026-12-03)
+==============================
+
+Performance Enhancement
+-----------------------
+
+- Do not batch file fetches, to ensure fetch workers all stay busy (`DM-56881 <https://rubinobs.atlassian.net/browse/DM-56881>`_)
+- ``HttpResourcePath`` now persists its cached ``requests.Session`` across context manager invocations so that underlying TCP/TLS connections remain open in the session pool instead of being closed at the end of each ``with`` block.
+  Streaming responses in ``HttpResourcePath.read()`` and ``_as_local()`` are now wrapped in context managers to promptly return connections to the pool, and ``HttpReadResourceHandle`` caches redirected back-end storage URLs across range reads for non-dCache servers with ``If-Match`` validation and automatic front-end fallback.
+  ``HttpResourcePath`` connection pools now share a pre-configured ``ssl.SSLContext`` via a custom ``HTTPAdapter``, eliminating repeated CA bundle and client certificate file reads when opening connections to redirected storage hosts.
+  ``HttpResourcePath`` now defaults ``$LSST_HTTP_BACKEND_PERSISTENT_CONNECTIONS`` to ``0`` (rather than the worker count) and sends ``Connection: close`` on back-end requests unless back-end connection persistence is explicitly configured, while keeping front-end redirector connections persistent. (`DM-57094 <https://rubinobs.atlassian.net/browse/DM-57094>`_)
+  Persistent HTTP connections that have been idle for longer than ``LSST_HTTP_IDLE_CONNECTION_TIMEOUT`` seconds (60 by default) are closed and replaced instead of reused.
+  A connection silently dropped by the network, for example while a notebook was left idle, no longer makes the next request wait for the read timeout. (`DM-57102 <https://rubinobs.atlassian.net/browse/DM-57102>`_)
+- Added optional parallel byte-range requests for HTTP downloads of files of 8 MiB or more.
+  Set ``LSST_HTTP_DOWNLOAD_STREAMS`` to the number of streams to use per file (for example 4); the default of 1 keeps the single-request download and retains the previous behavior.
+  The first range request also discovers the file size, so no separate size request is needed.
+  This is independent of ``LSST_RESOURCES_NUM_WORKERS``. (`DM-57102 <https://rubinobs.atlassian.net/browse/DM-57102>`_)
+
+
 Resources v30.0.12 (2026-10-27)
 ===============================
 
