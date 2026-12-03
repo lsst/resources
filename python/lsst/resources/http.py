@@ -513,7 +513,7 @@ def _get_dav_and_server_headers(path: ResourcePath | str) -> tuple[str | None, s
         with SessionStore(config=config).get(path) as session:
             # ResourcePath.__new__ is a scheme-dispatching factory declared as
             # returning the base class, which ty honors and mypy does not.
-            headers = path._extra_headers  # ty: ignore[unresolved-attribute]
+            headers = path._extra_headers  # ty: ignore[missing-attribute]
             resp = session.options(str(path), stream=False, timeout=config.timeout, headers=headers)
 
             dav_header = server_header = None

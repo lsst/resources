@@ -479,7 +479,7 @@ class DavResourcePath(ResourcePath):
                 # ResourcePath.__new__ is a scheme-dispatching factory
                 # declared as returning the base class; ty honors that
                 # declaration and mypy does not.
-                child.remove_dir(recursive=recursive)  # ty: ignore[unresolved-attribute]
+                child.remove_dir(recursive=recursive)  # ty: ignore[missing-attribute]
 
         # Remove empty top directory
         self.remove()
