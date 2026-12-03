@@ -157,8 +157,11 @@ class HttpResourcePathConfig:
 
     # Default number of parallel range requests used to download a single
     # file, and the minimum file size (bytes) for which downloads use all of
-    # them. The threshold matches boto3's default multipart threshold.
-    DEFAULT_DOWNLOAD_STREAMS: int = 8
+    # them. The default of 1 disables parallel downloads: more streams per
+    # file multiply the connections opened by callers that already download
+    # many files at once, so sites opt in. The threshold matches boto3's
+    # default multipart threshold.
+    DEFAULT_DOWNLOAD_STREAMS: int = 1
     PARALLEL_DOWNLOAD_THRESHOLD: int = 8 * 1024 * 1024
 
     # Default number of seconds a pooled connection may stay idle and still
@@ -1126,18 +1129,20 @@ class HttpResourcePath(ResourcePath):
     - LSST_HTTP_DOWNLOAD_STREAMS: number of parallel byte-range requests
         used to download a single file of at least
         PARALLEL_DOWNLOAD_THRESHOLD bytes (8 MiB) to a local file.
-        Default value: DEFAULT_DOWNLOAD_STREAMS (8). The first request asks
-        for PARALLEL_DOWNLOAD_THRESHOLD / LSST_HTTP_DOWNLOAD_STREAMS bytes
-        (1 MiB by default) and also reveals the file size, so files up to
+        Default value: DEFAULT_DOWNLOAD_STREAMS (1), which disables range
+        requests so each file is downloaded with a single GET. With a larger
+        value the first request asks for
+        PARALLEL_DOWNLOAD_THRESHOLD / LSST_HTTP_DOWNLOAD_STREAMS bytes
+        (2 MiB for 4 streams) and also reveals the file size, so files up to
         that size need a single request and smaller files above it use two
-        streams. A value of 1 disables range requests; passing
-        ``multithreaded=False`` to `as_local` or `transfer_from` disables
-        them for that call.
+        streams. Passing ``multithreaded=False`` to `as_local` or
+        `transfer_from` disables range requests for that call.
         This is independent of LSST_RESOURCES_NUM_WORKERS, which sets how
         many files bulk operations handle at once. Bulk operations such as
-        `ResourcePath.mtransfer` already use one stream per file. Reduce
-        this value when many files are downloaded concurrently by code
-        outside this package, to limit the total number of connections.
+        `ResourcePath.mtransfer` already use one stream per file. Only raise
+        this value where few files are downloaded at once, such as an
+        interactive session, since every stream is another connection to the
+        server.
     """
 
     @staticmethod
