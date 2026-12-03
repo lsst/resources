@@ -28,6 +28,8 @@ from threading import Thread
 from typing import cast
 from zipfile import ZipFile, ZipInfo
 
+from urllib3.response import HTTPResponse
+
 try:
     from cheroot import wsgi
     from wsgidav.wsgidav_app import WsgiDAVApp
@@ -52,6 +54,7 @@ from lsst.resources.davutils import (
     DavConfig,
     DavConfigPool,
     TokenAuthorizer,
+    redirect_location,
 )
 from lsst.resources.tests import GenericReadWriteTestCase, GenericTestCase
 from lsst.resources.utils import get_tempdir, makeTestTempDir, removeTestTempDir
@@ -1110,6 +1113,21 @@ class DavTokenAuthorizerTestCase(unittest.TestCase):
             os.chmod(token_file_path, stat.S_IRUSR | mode)
             with self.assertRaises(PermissionError):
                 TokenAuthorizer(token_file_path)
+
+
+class RedirectLocationTestCase(unittest.TestCase):
+    """Test extraction of the target of a redirect response."""
+
+    def test_location(self):
+        resp = HTTPResponse(body=b"", headers={"Location": "https://pool.example.org/f"}, status=307)
+        self.assertEqual(
+            redirect_location("GET", "https://door.example.org/f", resp), "https://pool.example.org/f"
+        )
+
+    def test_missing_location(self):
+        resp = HTTPResponse(body=b"", status=307, reason="Temporary Redirect")
+        with self.assertRaisesRegex(ValueError, "PUT .* has no Location header: 307"):
+            redirect_location("PUT", "https://door.example.org/f", resp)
 
 
 if __name__ == "__main__":
