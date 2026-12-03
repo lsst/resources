@@ -28,6 +28,8 @@ import re
 import ssl
 import stat
 import threading
+import time
+import weakref
 from collections.abc import Generator, Iterator
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
@@ -36,6 +38,8 @@ if TYPE_CHECKING:
     # defusedxml ships no type information, so let type checkers see the
     # standard library module that it hardens and mirrors.
     import xml.etree.ElementTree as eTree
+
+    from urllib3._base_connection import BaseHTTPConnection
 else:
     try:
         # Prefer 'defusedxml' (not part of standard library) if available,
@@ -67,11 +71,14 @@ import requests
 from astropy import units as u
 from requests.adapters import HTTPAdapter
 from requests.auth import AuthBase
+from urllib3 import PoolManager
+from urllib3.connectionpool import HTTPConnectionPool
 from urllib3.util.retry import Retry
 from urllib3.util.ssl_ import create_urllib3_context
 
 from lsst.utils.timer import time_this
 
+from ._parallel_download import RangeNotHonoredError, download_ranges, split_ranges
 from ._resourceHandles import ResourceHandleProtocol
 from ._resourceHandles._httpResourceHandle import HttpReadResourceHandle, parse_content_range_header
 from ._resourcePath import ResourceInfo, ResourcePath
@@ -148,12 +155,25 @@ class HttpResourcePathConfig:
     DEFAULT_FRONTEND_PERSISTENT_CONNECTIONS: int = 2
     DEFAULT_BACKEND_PERSISTENT_CONNECTIONS: int = 0
 
+    # Default number of parallel range requests used to download a single
+    # file, and the minimum file size (bytes) for which downloads use all of
+    # them. The threshold matches boto3's default multipart threshold.
+    DEFAULT_DOWNLOAD_STREAMS: int = 8
+    PARALLEL_DOWNLOAD_THRESHOLD: int = 8 * 1024 * 1024
+
+    # Default number of seconds a pooled connection may stay idle and still
+    # be reused. It is well below the idle timeouts of common NAT gateways,
+    # which may drop a connection without telling either end.
+    DEFAULT_IDLE_CONNECTION_TIMEOUT: float = 60.0
+
     # Accepted digest algorithms
     ACCEPTED_DIGESTS: list[str] = ["adler32", "md5", "sha-256", "sha-512"]
 
     def __init__(self) -> None:
         self._front_end_connections: int | None = None
         self._back_end_connections: int | None = None
+        self._download_streams: int | None = None
+        self._idle_connection_timeout: float | None = None
         self._digest_algorithm: str | None = None
         self._send_expect_on_put: bool | None = None
         self._fsspec_is_enabled: bool | None = None
@@ -204,6 +224,46 @@ class HttpResourcePathConfig:
             self._back_end_connections = default_pool_size
 
         return self._back_end_connections
+
+    @property
+    def download_streams(self) -> int:
+        """Number of parallel range requests used to download a single file.
+
+        A value of 1 disables parallel downloads.
+        """
+        if self._download_streams is not None:
+            return self._download_streams
+
+        try:
+            streams = int(os.environ.get("LSST_HTTP_DOWNLOAD_STREAMS", self.DEFAULT_DOWNLOAD_STREAMS))
+        except ValueError:
+            streams = self.DEFAULT_DOWNLOAD_STREAMS
+
+        self._download_streams = max(streams, 1)
+        return self._download_streams
+
+    @property
+    def idle_connection_timeout(self) -> float:
+        """Number of seconds a pooled connection may stay idle and still be
+        reused (`float`).
+
+        A connection idle for longer is closed and replaced by a new one.
+        """
+        if self._idle_connection_timeout is None:
+            self._idle_connection_timeout = _timeout_from_environment(
+                "LSST_HTTP_IDLE_CONNECTION_TIMEOUT", self.DEFAULT_IDLE_CONNECTION_TIMEOUT
+            )
+        return self._idle_connection_timeout
+
+    @property
+    def data_session_connections(self) -> int:
+        """Number of connections to the front end server to persist in the
+        data session.
+
+        At least one per download stream, so that parallel range requests
+        for a single file do not discard pooled connections.
+        """
+        return max(self.front_end_connections, self.download_streams)
 
     @property
     def digest_algorithm(self) -> str:
@@ -518,21 +578,127 @@ class BearerTokenAuth(AuthBase):
         return r
 
 
+class _IdleLimitedConnectionPool(HTTPConnectionPool):
+    """Connection pool that closes a pooled connection instead of reusing it
+    once it has been idle for longer than ``max_idle_time`` seconds.
+
+    Notes
+    -----
+    urllib3 already replaces a pooled connection that the server closed.
+    A connection that a NAT gateway or firewall dropped without telling
+    either end still looks open, though, and a request sent on it waits for
+    the whole read timeout before it is retried. Not reusing connections
+    that have been idle for a long time avoids that wait.
+
+    Concrete pool classes are made by `_idle_limited_pool_class`, which sets
+    ``max_idle_time``.
+    """
+
+    max_idle_time: float = math.inf
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._released_at: weakref.WeakKeyDictionary[BaseHTTPConnection, float] = weakref.WeakKeyDictionary()
+        self._released_at_lock = threading.Lock()
+
+    def _put_conn(self, conn: BaseHTTPConnection | None) -> None:
+        if conn is not None:
+            with self._released_at_lock:
+                self._released_at[conn] = time.monotonic()
+        super()._put_conn(conn)
+
+    def _get_conn(self, timeout: float | None = None) -> BaseHTTPConnection:
+        conn = super()._get_conn(timeout)
+        with self._released_at_lock:
+            released_at = self._released_at.pop(conn, None)
+        if released_at is not None and (idle := time.monotonic() - released_at) > self.max_idle_time:
+            log.debug("Closing connection to %s idle for %.1f seconds", self.host, idle)
+            # A closed connection reconnects when it is next used, as it does
+            # when urllib3 finds that the server has closed it.
+            conn.close()
+        return conn
+
+
+# Idle limited pool classes, by base pool class and maximum idle time.
+_idle_limited_pool_classes: dict[tuple[type[HTTPConnectionPool], float], type[HTTPConnectionPool]] = {}
+
+
+def _idle_limited_pool_class(
+    pool_cls: type[HTTPConnectionPool], max_idle_time: float
+) -> type[HTTPConnectionPool]:
+    """Return a subclass of ``pool_cls`` that does not reuse connections idle
+    for longer than ``max_idle_time`` seconds.
+
+    Parameters
+    ----------
+    pool_cls : `type` [`urllib3.connectionpool.HTTPConnectionPool`]
+        Pool class to extend.
+    max_idle_time : `float`
+        Maximum number of seconds a pooled connection may stay idle and still
+        be reused.
+
+    Returns
+    -------
+    idle_limited_cls : `type` [`urllib3.connectionpool.HTTPConnectionPool`]
+        The extended pool class, or ``pool_cls`` itself if it already limits
+        idle time.
+    """
+    if issubclass(pool_cls, _IdleLimitedConnectionPool):
+        return pool_cls
+    key = (pool_cls, max_idle_time)
+    if (idle_limited_cls := _idle_limited_pool_classes.get(key)) is None:
+        idle_limited_cls = _idle_limited_pool_classes.setdefault(
+            key,
+            type(
+                f"IdleLimited{pool_cls.__name__}",
+                (_IdleLimitedConnectionPool, pool_cls),
+                {"max_idle_time": max_idle_time},
+            ),
+        )
+    return idle_limited_cls
+
+
+def _limit_idle_time(manager: PoolManager, max_idle_time: float) -> None:
+    """Make every connection pool that ``manager`` creates from now on stop
+    reusing connections idle for longer than ``max_idle_time`` seconds.
+
+    Parameters
+    ----------
+    manager : `urllib3.PoolManager`
+        Pool manager, including a proxy manager, to modify.
+    max_idle_time : `float`
+        Maximum number of seconds a pooled connection may stay idle and still
+        be reused.
+    """
+    pool_classes: dict[str, type[HTTPConnectionPool]] = {
+        scheme: _idle_limited_pool_class(pool_cls, max_idle_time)
+        for scheme, pool_cls in manager.pool_classes_by_scheme.items()
+    }
+    # urllib3 does not annotate pool_classes_by_scheme, and ty infers from its
+    # default value that it can hold only the two default pool classes.
+    manager.pool_classes_by_scheme = pool_classes  # ty: ignore[invalid-assignment]
+
+
 class _TLSHTTPAdapter(HTTPAdapter):
     """An HTTPAdapter that reuses a shared `ssl.SSLContext` across all
     connection pools and loads CA/client certificates once per configuration.
+
+    Pooled connections idle for longer than ``max_idle_time`` seconds are
+    closed instead of reused.
     """
 
-    __attrs__ = [*HTTPAdapter.__attrs__, "_close_connection"]
+    __attrs__ = [*HTTPAdapter.__attrs__, "_close_connection", "_max_idle_time"]
 
     def __init__(
         self,
         *args: Any,
         config: HttpResourcePathConfig | None = None,
         close_connection: bool = False,
+        max_idle_time: float = math.inf,
         **kwargs: Any,
     ) -> None:
         self._close_connection = close_connection
+        self._max_idle_time = max_idle_time
         if config is not None:
             with config._adapter_tls_lock:
                 if config._adapter_ssl_context is None:
@@ -601,11 +767,14 @@ class _TLSHTTPAdapter(HTTPAdapter):
         ssl_context, _, _ = self._get_tls_state()
         pool_kwargs.setdefault("ssl_context", ssl_context)
         super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        _limit_idle_time(self.poolmanager, self._max_idle_time)
 
     def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
         ssl_context, _, _ = self._get_tls_state()
         proxy_kwargs.setdefault("ssl_context", ssl_context)
-        return super().proxy_manager_for(proxy, **proxy_kwargs)
+        manager = super().proxy_manager_for(proxy, **proxy_kwargs)
+        _limit_idle_time(manager, self._max_idle_time)
+        return manager
 
     def build_connection_pool_key_attributes(
         self,
@@ -648,6 +817,10 @@ class SessionStore:
     num_pools : `int`, optional
         Number of connection pools to keep: there is one pool per remote
         host.
+    front_end_connections : `int` or `None`, optional
+        Maximum number of connections to the front end server, the host of
+        the root URI of each session, to persist. If `None`, the value of
+        ``config.front_end_connections`` is used.
     backoff_min : `float`, optional
         Minimum value of the interval to compute the exponential
         backoff factor when retrying requests (seconds).
@@ -660,6 +833,7 @@ class SessionStore:
         self,
         config: HttpResourcePathConfig,
         num_pools: int = 10,
+        front_end_connections: int | None = None,
         backoff_min: float = 1.0,
         backoff_max: float = 3.0,
     ) -> None:
@@ -673,6 +847,8 @@ class SessionStore:
         # See documentation of urllib3 PoolManager class:
         # https://urllib3.readthedocs.io
         self._num_pools: int = num_pools
+
+        self._front_end_connections: int | None = front_end_connections
 
         # Minimum and maximum values of the interval to compute the exponential
         # backoff factor when retrying requests (seconds).
@@ -776,7 +952,11 @@ class SessionStore:
         )
 
         # Persist the specified number of connections to the front end server.
-        front_end_conns = self._config.front_end_connections
+        front_end_conns = (
+            self._front_end_connections
+            if self._front_end_connections is not None
+            else self._config.front_end_connections
+        )
         session.mount(
             root_uri,
             _TLSHTTPAdapter(
@@ -786,6 +966,7 @@ class SessionStore:
                 max_retries=retries,
                 config=self._config,
                 close_connection=(front_end_conns <= 0),
+                max_idle_time=self._config.idle_connection_timeout,
             ),
         )
 
@@ -805,6 +986,7 @@ class SessionStore:
                 max_retries=retries,
                 config=self._config,
                 close_connection=(back_end_conns <= 0),
+                max_idle_time=self._config.idle_connection_timeout,
             ),
         )
 
@@ -838,11 +1020,28 @@ class SessionStore:
         return session
 
 
-def _make_session_store(config: HttpResourcePathConfig) -> SessionStore:
-    """Create a `SessionStore` configured from `HttpResourcePathConfig`."""
+def _make_session_store(
+    config: HttpResourcePathConfig, front_end_connections: int | None = None
+) -> SessionStore:
+    """Create a `SessionStore` configured from `HttpResourcePathConfig`.
+
+    Parameters
+    ----------
+    config : `HttpResourcePathConfig`
+        Configuration items shared by all instances of HttpResourcePath.
+    front_end_connections : `int` or `None`, optional
+        Maximum number of connections to the front end server to persist.
+        If `None`, the value of ``config.front_end_connections`` is used.
+
+    Returns
+    -------
+    store : `SessionStore`
+        The new session store.
+    """
     return SessionStore(
         config=config,
         num_pools=200,
+        front_end_connections=front_end_connections,
         backoff_min=config.backoff_min,
         backoff_max=config.backoff_max,
     )
@@ -906,6 +1105,14 @@ class HttpResourcePath(ResourcePath):
         Default values: DEFAULT_FRONTEND_PERSISTENT_CONNECTIONS and
         DEFAULT_BACKEND_PERSISTENT_CONNECTIONS.
 
+    - LSST_HTTP_IDLE_CONNECTION_TIMEOUT: number of seconds a persisted
+        connection may stay idle and still be reused. A connection idle for
+        longer is closed and a new one is opened, which avoids waiting for
+        the read timeout on a connection that the network silently dropped,
+        for example while a notebook was left idle.
+        Default value: DEFAULT_IDLE_CONNECTION_TIMEOUT (60 seconds). Set to
+        ``inf`` to reuse idle connections without limit.
+
     - LSST_HTTP_DIGEST: case-insensitive name of the digest algorithm to
         ask the server to compute for every file's content sent to the server
         via a PUT request. No digest is requested if this variable is not set
@@ -915,6 +1122,22 @@ class HttpResourcePath(ResourcePath):
     - LSST_HTTP_ENABLE_FSSPEC: the presence of this environment variable
         activates the usage of `fsspec` compatible file system to read
         a HTTP URL. The value of the variable is not inspected.
+
+    - LSST_HTTP_DOWNLOAD_STREAMS: number of parallel byte-range requests
+        used to download a single file of at least
+        PARALLEL_DOWNLOAD_THRESHOLD bytes (8 MiB) to a local file.
+        Default value: DEFAULT_DOWNLOAD_STREAMS (8). The first request asks
+        for PARALLEL_DOWNLOAD_THRESHOLD / LSST_HTTP_DOWNLOAD_STREAMS bytes
+        (1 MiB by default) and also reveals the file size, so files up to
+        that size need a single request and smaller files above it use two
+        streams. A value of 1 disables range requests; passing
+        ``multithreaded=False`` to `as_local` or `transfer_from` disables
+        them for that call.
+        This is independent of LSST_RESOURCES_NUM_WORKERS, which sets how
+        many files bulk operations handle at once. Bulk operations such as
+        `ResourcePath.mtransfer` already use one stream per file. Reduce
+        this value when many files are downloaded concurrently by code
+        outside this package, to limit the total number of connections.
     """
 
     @staticmethod
@@ -975,7 +1198,7 @@ class HttpResourcePath(ResourcePath):
     # kind of request. Some servers close the connection when redirecting
     # the client to a back end server, for instance when serving a PUT
     # request.
-    _data_session_store = _make_session_store(_config)
+    _data_session_store = _make_session_store(_config, front_end_connections=_config.data_session_connections)
 
     # Connector used by a session pool to establish network connections to
     # remote servers. This connector is exclusively used by fsspec file system
@@ -1100,7 +1323,9 @@ class HttpResourcePath(ResourcePath):
         HttpResourcePath._data_session_store.clear()
         HttpResourcePath._config = HttpResourcePathConfig()
         HttpResourcePath._metadata_session_store = _make_session_store(HttpResourcePath._config)
-        HttpResourcePath._data_session_store = _make_session_store(HttpResourcePath._config)
+        HttpResourcePath._data_session_store = _make_session_store(
+            HttpResourcePath._config, front_end_connections=HttpResourcePath._config.data_session_connections
+        )
 
     def exists(self) -> bool:
         """Check that a remote HTTP resource exists."""
@@ -1704,53 +1929,218 @@ class HttpResourcePath(ResourcePath):
             A URI to a local POSIX file corresponding to a local temporary
             downloaded copy of the resource.
         """
-        # Use the response as a context manager to ensure that the streaming
-        # connection is released back to the pool as soon as the download
-        # operation is finished.
-        with self.data_session as session:
-            if tmpdir is None:
-                temp_dir, buffer_size = self._config.tmpdir_buffersize
-                tmpdir = ResourcePath(temp_dir, forceDirectory=True)
-            else:
-                buffer_size = _calc_tmpdir_buffer_size(tmpdir.ospath)
+        if tmpdir is None:
+            temp_dir, buffer_size = self._config.tmpdir_buffersize
+            tmpdir = ResourcePath(temp_dir, forceDirectory=True)
+        else:
+            buffer_size = _calc_tmpdir_buffer_size(tmpdir.ospath)
 
-            with ResourcePath.temporary_uri(
-                suffix=self.getExtension(), prefix=tmpdir, delete=True
-            ) as tmp_uri:
-                with session.get(self.geturl(), stream=True, timeout=self._config.timeout) as resp:
-                    if resp.status_code != requests.codes.ok:
-                        raise FileNotFoundError(
-                            f"Unable to download resource {self}; status: {resp.status_code} {resp.reason}"
-                        )
+        # Every response is closed once its body has been read, which returns
+        # its connection to the data session pool for reuse by later
+        # downloads.
+        with (
+            self.data_session as session,
+            ResourcePath.temporary_uri(suffix=self.getExtension(), prefix=tmpdir, delete=True) as tmp_uri,
+        ):
+            downloaded = False
+            if multithreaded and self._config.download_streams > 1:
+                downloaded = self._download_ranges(session, tmp_uri, buffer_size)
+            if not downloaded:
+                self._download_single_stream(session, tmp_uri, buffer_size)
+            yield tmp_uri
 
-                    expected_length = int(resp.headers.get("Content-Length", "-1"))
-                    with time_this(
-                        log,
-                        msg="GET %s [length=%d] to local file %s [chunk_size=%d]",
-                        args=(self, expected_length, tmp_uri, buffer_size),
-                        mem_usage=self._config.collect_memory_usage,
-                        mem_unit=u.mebibyte,
-                    ):
-                        content_length = 0
-                        with open(tmp_uri.ospath, "wb", buffering=buffer_size) as tmpFile:
-                            for chunk in resp.iter_content(chunk_size=buffer_size):
-                                tmpFile.write(chunk)
-                                content_length += len(chunk)
+    def _download_ranges(self, session: _SessionWrapper, tmp_uri: ResourcePath, buffer_size: int) -> bool:
+        """Download this resource into ``tmp_uri`` using parallel byte-range
+        requests.
 
-                    # Check that the expected and actual content lengths match.
-                    # Perform this check only when the contents of the file
-                    # was not encoded by the server.
-                    if (
-                        "Content-Encoding" not in resp.headers
-                        and expected_length >= 0
-                        and expected_length != content_length
-                    ):
-                        raise ValueError(
-                            "Size of downloaded file does not match value in Content-Length header "
-                            f"for {self}: expecting {expected_length} and got {content_length} bytes"
-                        )
+        Parameters
+        ----------
+        session : `_SessionWrapper`
+            Session to send the requests with. Shared between threads.
+        tmp_uri : `ResourcePath`
+            Local file to write.
+        buffer_size : `int`
+            Size of the chunks to read and write.
 
-                yield tmp_uri
+        Returns
+        -------
+        downloaded : `bool`
+            `True` if the file was downloaded; `False` if the server's
+            responses mean a plain single-stream GET must be used instead.
+
+        Notes
+        -----
+        The first request asks for a small leading range and doubles as the
+        size probe: its ``Content-Range`` gives the total size, and the
+        remaining ranges are requested as soon as its headers arrive, while
+        its body is still being received. A small first range keeps it from
+        being the last to finish. Small files need only that one request.
+        """
+        n_streams = self._config.download_streams
+        threshold = self._config.PARALLEL_DOWNLOAD_THRESHOLD
+        first_size = max(threshold // n_streams, 1)
+        headers = {"Range": f"bytes=0-{first_size - 1}", "Accept-Encoding": "identity"}
+        resp = session.get(self.geturl(), headers=headers, stream=True, timeout=self._config.timeout)
+        try:
+            if resp.status_code == requests.codes.ok:
+                # The server ignored the range and is sending the whole file.
+                self._write_response(resp, tmp_uri, buffer_size, n_streams=1)
+                return True
+            if resp.status_code == requests.codes.range_not_satisfiable:
+                # An empty file has no byte 0.
+                return False
+            if resp.status_code != requests.codes.partial_content:
+                raise FileNotFoundError(
+                    f"Unable to download resource {self}; status: {resp.status_code} {resp.reason}"
+                )
+            if _is_content_encoded(resp):
+                # Encoded fragments cannot be decoded independently.
+                return False
+            content_range_header = resp.headers.get("Content-Range")
+            if content_range_header is None:
+                raise ValueError(f"Partial response for {self} has no Content-Range header")
+            content_range = parse_content_range_header(content_range_header)
+            size = content_range.total
+            if size is None:
+                return False
+            # Content-Range offsets are inclusive.
+            first_last = min(first_size, size) - 1
+            if (content_range.range_start, content_range.range_end) != (0, first_last):
+                raise ValueError(
+                    f"Response for bytes 0-{first_last} of {self} has Content-Range {content_range_header!r}"
+                )
+
+            ranges = [range(first_last + 1)]
+            remaining = size - first_size
+            if remaining > 0:
+                n_rest = n_streams - 1 if size >= threshold else 1
+                ranges.extend(
+                    range(first_size + r.start, first_size + r.stop) for r in split_ranges(remaining, n_rest)
+                )
+
+            def fetch(byte_range: range) -> Iterator[bytes]:
+                if byte_range.start == 0:
+                    return resp.iter_content(chunk_size=buffer_size)
+                return self._fetch_range(session, byte_range, buffer_size)
+
+            with time_this(
+                log,
+                msg="GET %s [length=%d] to local file %s [streams=%d]",
+                args=(self, size, tmp_uri, len(ranges)),
+                mem_usage=self._config.collect_memory_usage,
+                mem_unit=u.mebibyte,
+            ):
+                download_ranges(tmp_uri.ospath, size, ranges, fetch)
+            return True
+        except RangeNotHonoredError:
+            log.debug("Server did not honor range requests for %s; using a single stream.", self)
+            return False
+        finally:
+            resp.close()
+
+    def _fetch_range(self, session: _SessionWrapper, byte_range: range, buffer_size: int) -> Iterator[bytes]:
+        """Yield the bytes at the offsets of ``byte_range``.
+
+        Parameters
+        ----------
+        session : `_SessionWrapper`
+            Session to send the request with. Shared between threads.
+        byte_range : `range`
+            Offsets of the bytes to fetch, with a step of 1.
+        buffer_size : `int`
+            Size of the chunks to yield.
+
+        Yields
+        ------
+        chunk : `bytes`
+            Consecutive chunks of the range.
+        """
+        # HTTP byte ranges include their last offset.
+        first, last = byte_range.start, byte_range.stop - 1
+        headers = {"Range": f"bytes={first}-{last}", "Accept-Encoding": "identity"}
+        with session.get(self.geturl(), headers=headers, stream=True, timeout=self._config.timeout) as resp:
+            if resp.status_code == requests.codes.ok:
+                raise RangeNotHonoredError(f"Server returned the whole of {self} for a range request")
+            if _is_content_encoded(resp):
+                # Encoded fragments cannot be decoded independently.
+                raise RangeNotHonoredError(f"Server returned an encoded range of {self}")
+            if resp.status_code != requests.codes.partial_content:
+                raise FileNotFoundError(
+                    f"Unable to download bytes {first}-{last} of {self}; "
+                    f"status: {resp.status_code} {resp.reason}"
+                )
+            content_range_header = resp.headers.get("Content-Range")
+            content_range = parse_content_range_header(content_range_header) if content_range_header else None
+            if content_range is None or (content_range.range_start, content_range.range_end) != (first, last):
+                raise ValueError(
+                    f"Response for bytes {first}-{last} of {self} has Content-Range {content_range_header!r}"
+                )
+            yield from resp.iter_content(chunk_size=buffer_size)
+
+    def _download_single_stream(
+        self, session: _SessionWrapper, tmp_uri: ResourcePath, buffer_size: int
+    ) -> None:
+        """Download this resource into ``tmp_uri`` with a single GET request.
+
+        Parameters
+        ----------
+        session : `_SessionWrapper`
+            Session to send the request with.
+        tmp_uri : `ResourcePath`
+            Local file to write. Overwritten if it exists.
+        buffer_size : `int`
+            Size of the chunks to read and write.
+        """
+        with session.get(self.geturl(), stream=True, timeout=self._config.timeout) as resp:
+            if resp.status_code != requests.codes.ok:
+                raise FileNotFoundError(
+                    f"Unable to download resource {self}; status: {resp.status_code} {resp.reason}"
+                )
+            self._write_response(resp, tmp_uri, buffer_size)
+
+    def _write_response(
+        self, resp: requests.Response, tmp_uri: ResourcePath, buffer_size: int, n_streams: int = 1
+    ) -> None:
+        """Write the whole body of a 200 response to ``tmp_uri`` and check
+        its length.
+
+        Parameters
+        ----------
+        resp : `requests.Response`
+            Streamed response whose body is the whole resource.
+        tmp_uri : `ResourcePath`
+            Local file to write. Overwritten if it exists.
+        buffer_size : `int`
+            Size of the chunks to read and write.
+        n_streams : `int`, optional
+            Number of streams, recorded in the log message.
+        """
+        expected_length = int(resp.headers.get("Content-Length", "-1"))
+        with time_this(
+            log,
+            msg="GET %s [length=%d] to local file %s [chunk_size=%d, streams=%d]",
+            args=(self, expected_length, tmp_uri, buffer_size, n_streams),
+            mem_usage=self._config.collect_memory_usage,
+            mem_unit=u.mebibyte,
+        ):
+            content_length = 0
+            with open(tmp_uri.ospath, "wb", buffering=buffer_size) as tmpFile:
+                for chunk in resp.iter_content(chunk_size=buffer_size):
+                    tmpFile.write(chunk)
+                    content_length += len(chunk)
+
+        # Check that the expected and actual content lengths match.
+        # Perform this check only when the contents of the file was not
+        # encoded by the server.
+        if (
+            "Content-Encoding" not in resp.headers
+            and expected_length >= 0
+            and expected_length != content_length
+        ):
+            raise ValueError(
+                f"Size of downloaded file does not match value in Content-Length header for {self}: "
+                f"expecting {expected_length} and got {content_length} bytes"
+            )
 
     def _send_webdav_request(
         self,
@@ -2211,6 +2601,13 @@ def _total_size_from_partial_content(resp: requests.Response) -> int | None:
     if (content_range_header := resp.headers.get("Content-Range")) is None:
         return None
     return parse_content_range_header(content_range_header).total
+
+
+def _is_content_encoded(resp: requests.Response) -> bool:
+    """Return `True` if the response body has a content encoding other than
+    identity.
+    """
+    return resp.headers.get("Content-Encoding", "identity").strip().lower() != "identity"
 
 
 def _dump_response(resp: requests.Response) -> None:

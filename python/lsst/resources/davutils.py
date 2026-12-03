@@ -50,7 +50,7 @@ except ImportError:
 import yaml
 from astropy import units as u
 from urllib3 import PoolManager, make_headers
-from urllib3.response import HTTPResponse
+from urllib3.response import BaseHTTPResponse
 from urllib3.util import Retry, Timeout, Url, parse_url
 
 from lsst.utils.logging import getLogger
@@ -829,7 +829,7 @@ class DavFileSizeCache:
                 return None
 
 
-def unexpected_status_error(method: str, url: str, resp: HTTPResponse) -> Exception:
+def unexpected_status_error(method: str, url: str, resp: BaseHTTPResponse) -> Exception:
     """Raise an exception from `resp`.
 
     Parameters
@@ -847,6 +847,37 @@ def unexpected_status_error(method: str, url: str, resp: HTTPResponse) -> Except
         message += f" [response body: {body}]"
 
     return ValueError(message)
+
+
+def redirect_location(method: str, url: str, resp: BaseHTTPResponse) -> str:
+    """Return the URL a redirect response points to.
+
+    Parameters
+    ----------
+    method : `str`
+        The method of the redirected request.
+    url : `str`
+        The URL of the redirected request.
+    resp : `BaseHTTPResponse`
+        The redirect response.
+
+    Returns
+    -------
+    location : `str`
+        Value of the ``Location`` header of ``resp``.
+
+    Raises
+    ------
+    ValueError
+        Raised if ``resp`` has no ``Location`` header.
+    """
+    location = resp.headers.get("Location")
+    if location is None:
+        raise ValueError(
+            f"Redirect response to HTTP request {method} {redact_url(url)} has no Location header: "
+            f"{resp.status} {resp.reason}"
+        )
+    return location
 
 
 class DavClient:
@@ -1019,7 +1050,7 @@ class DavClient:
         if "DAV" not in resp.headers:
             raise ValueError(f"Server of {resp.geturl()} does not implement webDAV protocol")
 
-        if "1" not in resp.headers.get("DAV").replace(" ", "").split(","):
+        if "1" not in resp.headers["DAV"].replace(" ", "").split(","):
             raise ValueError(
                 f"Server of {resp.geturl()} does not advertise required compliance to webDAV protocol class 1"
             )
@@ -1035,7 +1066,7 @@ class DavClient:
 
         return details
 
-    def _get_response_url(self, resp: HTTPResponse, default_url: str) -> str:
+    def _get_response_url(self, resp: BaseHTTPResponse, default_url: str) -> str:
         """Return the URL that response `resp` was obtained from.
 
         If `resp` contains no redirection history, return `default_url`.
@@ -1087,7 +1118,7 @@ class DavClient:
         redirect: bool = True,
         pool_manager: PoolManager | None = None,
         **kwargs: dict[Any, Any],
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         """Send a generic HTTP request and return the response.
 
         Parameters
@@ -1117,7 +1148,7 @@ class DavClient:
 
         Returns
         -------
-        resp: `HTTPResponse`
+        resp: `BaseHTTPResponse`
             Response to the request as received from the server.
         """
         # Retrieve the URL we must use to send this request to one of this
@@ -1171,7 +1202,7 @@ class DavClient:
         url: str,
         headers: dict[str, str] | None = None,
         pool_manager: PoolManager | None = None,
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         """Send a HTTP OPTIONS request and return the response unmodified.
 
         Parameters
@@ -1185,7 +1216,7 @@ class DavClient:
 
         Returns
         -------
-        resp: `HTTPResponse`
+        resp: `BaseHTTPResponse`
             Response to the request as received from the server.
 
         Notes
@@ -1200,7 +1231,7 @@ class DavClient:
         headers: dict[str, str] | None = None,
         preload_content: bool = True,
         pool_manager: PoolManager | None = None,
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         """Send a webDAV COPY request and return the response unmodified.
 
         Parameters
@@ -1225,7 +1256,7 @@ class DavClient:
         url: str,
         headers: dict[str, str] | None = None,
         pool_manager: PoolManager | None = None,
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         """Send a HTTP DELETE request and return the response unmodified.
 
         Parameters
@@ -1250,7 +1281,7 @@ class DavClient:
         preload_content: bool = True,
         redirect: bool = True,
         pool_manager: PoolManager | None = None,
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         """Send a HTTP GET request and return the response unmodified.
 
         Parameters
@@ -1271,7 +1302,7 @@ class DavClient:
 
         Returns
         -------
-        resp: `HTTPResponse`
+        resp: `BaseHTTPResponse`
             Response to the GET request as received from the server.
 
         Notes
@@ -1292,7 +1323,7 @@ class DavClient:
         url: str,
         headers: dict[str, str] | None = None,
         pool_manager: PoolManager | None = None,
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         """Send a HTTP HEAD request and return the response.
 
         Parameters
@@ -1316,7 +1347,7 @@ class DavClient:
         url: str,
         headers: dict[str, str] | None = None,
         pool_manager: PoolManager | None = None,
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         """Send a webDAV MKCOL request and return the response unmodified.
 
         Parameters
@@ -1339,7 +1370,7 @@ class DavClient:
         url: str,
         headers: dict[str, str] | None = None,
         pool_manager: PoolManager | None = None,
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         """Send a webDAV MOVE request and return the response unmodified.
 
         Parameters
@@ -1363,7 +1394,7 @@ class DavClient:
         headers: dict[str, str] | None = None,
         body: str = "",
         pool_manager: PoolManager | None = None,
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         """Send a webDAV PROPFIND request and return the response unmodified.
 
         Parameters
@@ -1391,7 +1422,7 @@ class DavClient:
         preload_content: bool = True,
         redirect: bool = True,
         pool_manager: PoolManager | None = None,
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         """Send a HTTP PUT request and return the response unmodified.
 
         Parameters
@@ -1414,7 +1445,7 @@ class DavClient:
 
         Returns
         -------
-        resp: `HTTPResponse`
+        resp: `BaseHTTPResponse`
             Response to the PUT request as received from the server.
 
         Notes
@@ -1455,7 +1486,7 @@ class DavClient:
         self,
         url: str,
         headers: dict[str, str] | None = None,
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         """Send a HTTP HEAD request, process and return the response
         only if successful.
 
@@ -1483,7 +1514,7 @@ class DavClient:
         headers: dict[str, str] | None = None,
         preload_content: bool = True,
         redirect: bool = True,
-    ) -> tuple[str, HTTPResponse]:
+    ) -> tuple[str, BaseHTTPResponse]:
         """Send a HTTP GET request.
 
         Parameters
@@ -1505,7 +1536,7 @@ class DavClient:
         url: `str`
             The URL we used to obtain this response. It may be different from
             the URL passed as argument in case of redirection.
-        resp: `HTTPResponse`
+        resp: `BaseHTTPResponse`
             Response to the GET request as received from the server.
         """
         # Send the GET request to the frontend servers.
@@ -1532,7 +1563,7 @@ class DavClient:
         self,
         url: str,
         headers: dict[str, str] | None = None,
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         """Send a HTTP OPTIONS request and return the response on success.
 
         Parameters
@@ -1544,7 +1575,7 @@ class DavClient:
 
         Returns
         -------
-        resp: `HTTPResponse`
+        resp: `BaseHTTPResponse`
             Response to the request as received from the server.
         """
         resp = self._options(url=url, headers=headers)
@@ -1560,7 +1591,7 @@ class DavClient:
         headers: dict[str, str] | None = None,
         body: str = "",
         depth: str = "0",
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         """Send a HTTP PROPFIND request and return the unmodified response on
         success.
 
@@ -1624,7 +1655,7 @@ class DavClient:
             case HTTPStatus.OK | HTTPStatus.CREATED | HTTPStatus.NO_CONTENT:
                 redirect_url = url
             case status if status in resp.REDIRECT_STATUSES:
-                redirect_url = resp.headers.get("Location")
+                redirect_url = redirect_location("PUT", url, resp)
             case _:
                 raise unexpected_status_error("PUT", url, resp)
 
@@ -1905,7 +1936,7 @@ class DavClient:
         )
         return result
 
-    def move(self, source_url: str, destination_url: str, overwrite: bool = False) -> HTTPResponse:
+    def move(self, source_url: str, destination_url: str, overwrite: bool = False) -> BaseHTTPResponse:
         """Send a webDAV MOVE request and return the response unmodified.
 
         Parameters
@@ -1919,7 +1950,7 @@ class DavClient:
 
         Returns
         -------
-        resp : `HTTPResponse`
+        resp : `BaseHTTPResponse`
             The unmodified response received from the server.
         """
         headers = {
@@ -2066,12 +2097,12 @@ class DavClient:
         # This is a NOP for a generic webDAV server.
         pass
 
-    def _write_response_body_to_file(self, resp: HTTPResponse, filename: str, chunk_size: int) -> int:
+    def _write_response_body_to_file(self, resp: BaseHTTPResponse, filename: str, chunk_size: int) -> int:
         """Write the response body to a local file.
 
         Parameters
         ----------
-        resp : `HTTPResponse`
+        resp : `BaseHTTPResponse`
             The HTTP Response to read the body from.
         filename : `str`
             Local file to write the content to. If the file already exists,
@@ -2092,7 +2123,7 @@ class DavClient:
             with open(filename, "wb", buffering=0) as file:
                 view = memoryview(bytearray(chunk_size))
                 while True:
-                    if (count := resp.readinto(view)) > 0:  # type: ignore
+                    if (count := resp.readinto(view)) > 0:
                         content_length += count
                         file.write(view[:count])
                     else:
@@ -2718,7 +2749,7 @@ class DavClientDCache(DavClientURLSigner):
         url: str,
         headers: dict[str, str] | None = None,
         pool_manager: PoolManager | None = None,
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         # Docstring inherited.
         return self._request("MKCOL", url=url, headers=headers, pool_manager=self._mkcol_pool_manager)
 
@@ -2728,7 +2759,7 @@ class DavClientDCache(DavClientURLSigner):
         url: str,
         headers: dict[str, str] | None = None,
         pool_manager: PoolManager | None = None,
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         # Docstring inherited.
         return self._request("MOVE", url=url, headers=headers, pool_manager=self._move_pool_manager)
 
@@ -2739,7 +2770,7 @@ class DavClientDCache(DavClientURLSigner):
         headers: dict[str, str] | None = None,
         body: str = "",
         pool_manager: PoolManager | None = None,
-    ) -> HTTPResponse:
+    ) -> BaseHTTPResponse:
         # Docstring inherited.
         return self._request(
             "PROPFIND", url=url, headers=headers, body=body, pool_manager=self._propfind_pool_manager
@@ -2772,7 +2803,7 @@ class DavClientDCache(DavClientURLSigner):
             case HTTPStatus.OK | HTTPStatus.CREATED | HTTPStatus.NO_CONTENT:
                 redirect_url = url
             case status if status in resp.REDIRECT_STATUSES:
-                redirect_url = resp.headers.get("Location")
+                redirect_url = redirect_location("PUT", url, resp)
             case _:
                 raise unexpected_status_error("PUT", url, resp)
 
@@ -2859,7 +2890,7 @@ class DavClientDCache(DavClientURLSigner):
         # We were redirected to a backend server. Send a GET request to the
         # backend server and ask it to close the HTTP connection to force
         # closing the network connection.
-        redirect_url = resp.headers.get("Location")
+        redirect_url = redirect_location("GET", url, resp)
         _, resp = self.get(redirect_url, headers={"Connection": "close"}, preload_content=False)
         match resp.status:
             case HTTPStatus.OK:
@@ -2895,7 +2926,7 @@ class DavClientDCache(DavClientURLSigner):
             case HTTPStatus.OK:
                 return backend_url, resp.data
             case status if status in resp.REDIRECT_STATUSES:
-                redirect_url = resp.headers.get("Location")
+                redirect_url = redirect_location("GET", url, resp)
             case _:
                 raise unexpected_status_error("GET", url, resp)
 
@@ -3067,7 +3098,7 @@ class DavClientDCache(DavClientURLSigner):
         backend_headers.update(range_headers)
         backend_headers.update({"Connection": "close"})
 
-        redirect_url = resp.headers.get("Location")
+        redirect_url = redirect_location("GET (with 'Range' header)", url, resp)
         _, resp = self.get(redirect_url, headers=backend_headers, redirect=True)
         match resp.status:
             case HTTPStatus.PARTIAL_CONTENT:
@@ -3130,7 +3161,7 @@ class DavClientXrootD(DavClientURLSigner):
                 redirect_url = url
                 break
             elif resp.status in resp.REDIRECT_STATUSES:
-                redirect_url = resp.headers.get("Location")
+                redirect_url = redirect_location("PUT", url, resp)
                 break
             elif resp.status == HTTPStatus.LOCKED:
                 # Sometimes XRootD servers respond with status code LOCKED and
@@ -3314,7 +3345,7 @@ class DavClientXrootD(DavClientURLSigner):
                 # There is a file at target URL
                 if "Content-Length" in resp.headers:
                     href = url.replace(self._base_url, "", 1)
-                    size = int(resp.headers.get("Content-Length"))
+                    size = int(resp.headers["Content-Length"])
                     return DavFileMetadata(self._base_url, href=href, exists=True, is_dir=False, size=size)
                 else:
                     raise ValueError(
@@ -3919,14 +3950,14 @@ def expand_vars(path: str | None) -> str | None:
     return None if path is None else os.path.expandvars(path)
 
 
-def dump_response(method: str, resp: HTTPResponse, dump_body: bool = False) -> None:
+def dump_response(method: str, resp: BaseHTTPResponse, dump_body: bool = False) -> None:
     """Dump response for debugging purposes.
 
     Parameters
     ----------
     method : `str`
         Method name to include in log output.
-    resp : `HTTPResponse`
+    resp : `BaseHTTPResponse`
         Response to dump.
     dump_body : `bool`, optional
         Whether or not to issue a debug log message.
