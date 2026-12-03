@@ -201,7 +201,7 @@ root = ["./python"]
 [tool.ty.rules]
 # The cloud backends are optional dependencies guarded by try/except ImportError,
 # so their imports are expected to be unresolvable in a minimal environment.
-unresolved-import = "ignore"
+import-not-found = "ignore"
 
 [tool.numpydoc_validation]
 checks = [
