@@ -28,6 +28,8 @@ import re
 import ssl
 import stat
 import threading
+import time
+import weakref
 from collections.abc import Generator, Iterator
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
@@ -36,6 +38,8 @@ if TYPE_CHECKING:
     # defusedxml ships no type information, so let type checkers see the
     # standard library module that it hardens and mirrors.
     import xml.etree.ElementTree as eTree
+
+    from urllib3._base_connection import BaseHTTPConnection
 else:
     try:
         # Prefer 'defusedxml' (not part of standard library) if available,
@@ -67,6 +71,8 @@ import requests
 from astropy import units as u
 from requests.adapters import HTTPAdapter
 from requests.auth import AuthBase
+from urllib3 import PoolManager
+from urllib3.connectionpool import HTTPConnectionPool
 from urllib3.util.retry import Retry
 from urllib3.util.ssl_ import create_urllib3_context
 
@@ -155,6 +161,11 @@ class HttpResourcePathConfig:
     DEFAULT_DOWNLOAD_STREAMS: int = 8
     PARALLEL_DOWNLOAD_THRESHOLD: int = 8 * 1024 * 1024
 
+    # Default number of seconds a pooled connection may stay idle and still
+    # be reused. It is well below the idle timeouts of common NAT gateways,
+    # which may drop a connection without telling either end.
+    DEFAULT_IDLE_CONNECTION_TIMEOUT: float = 60.0
+
     # Accepted digest algorithms
     ACCEPTED_DIGESTS: list[str] = ["adler32", "md5", "sha-256", "sha-512"]
 
@@ -162,6 +173,7 @@ class HttpResourcePathConfig:
         self._front_end_connections: int | None = None
         self._back_end_connections: int | None = None
         self._download_streams: int | None = None
+        self._idle_connection_timeout: float | None = None
         self._digest_algorithm: str | None = None
         self._send_expect_on_put: bool | None = None
         self._fsspec_is_enabled: bool | None = None
@@ -229,6 +241,19 @@ class HttpResourcePathConfig:
 
         self._download_streams = max(streams, 1)
         return self._download_streams
+
+    @property
+    def idle_connection_timeout(self) -> float:
+        """Number of seconds a pooled connection may stay idle and still be
+        reused (`float`).
+
+        A connection idle for longer is closed and replaced by a new one.
+        """
+        if self._idle_connection_timeout is None:
+            self._idle_connection_timeout = _timeout_from_environment(
+                "LSST_HTTP_IDLE_CONNECTION_TIMEOUT", self.DEFAULT_IDLE_CONNECTION_TIMEOUT
+            )
+        return self._idle_connection_timeout
 
     @property
     def data_session_connections(self) -> int:
@@ -553,21 +578,127 @@ class BearerTokenAuth(AuthBase):
         return r
 
 
+class _IdleLimitedConnectionPool(HTTPConnectionPool):
+    """Connection pool that closes a pooled connection instead of reusing it
+    once it has been idle for longer than ``max_idle_time`` seconds.
+
+    Notes
+    -----
+    urllib3 already replaces a pooled connection that the server closed.
+    A connection that a NAT gateway or firewall dropped without telling
+    either end still looks open, though, and a request sent on it waits for
+    the whole read timeout before it is retried. Not reusing connections
+    that have been idle for a long time avoids that wait.
+
+    Concrete pool classes are made by `_idle_limited_pool_class`, which sets
+    ``max_idle_time``.
+    """
+
+    max_idle_time: float = math.inf
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._released_at: weakref.WeakKeyDictionary[BaseHTTPConnection, float] = weakref.WeakKeyDictionary()
+        self._released_at_lock = threading.Lock()
+
+    def _put_conn(self, conn: BaseHTTPConnection | None) -> None:
+        if conn is not None:
+            with self._released_at_lock:
+                self._released_at[conn] = time.monotonic()
+        super()._put_conn(conn)
+
+    def _get_conn(self, timeout: float | None = None) -> BaseHTTPConnection:
+        conn = super()._get_conn(timeout)
+        with self._released_at_lock:
+            released_at = self._released_at.pop(conn, None)
+        if released_at is not None and (idle := time.monotonic() - released_at) > self.max_idle_time:
+            log.debug("Closing connection to %s idle for %.1f seconds", self.host, idle)
+            # A closed connection reconnects when it is next used, as it does
+            # when urllib3 finds that the server has closed it.
+            conn.close()
+        return conn
+
+
+# Idle limited pool classes, by base pool class and maximum idle time.
+_idle_limited_pool_classes: dict[tuple[type[HTTPConnectionPool], float], type[HTTPConnectionPool]] = {}
+
+
+def _idle_limited_pool_class(
+    pool_cls: type[HTTPConnectionPool], max_idle_time: float
+) -> type[HTTPConnectionPool]:
+    """Return a subclass of ``pool_cls`` that does not reuse connections idle
+    for longer than ``max_idle_time`` seconds.
+
+    Parameters
+    ----------
+    pool_cls : `type` [`urllib3.connectionpool.HTTPConnectionPool`]
+        Pool class to extend.
+    max_idle_time : `float`
+        Maximum number of seconds a pooled connection may stay idle and still
+        be reused.
+
+    Returns
+    -------
+    idle_limited_cls : `type` [`urllib3.connectionpool.HTTPConnectionPool`]
+        The extended pool class, or ``pool_cls`` itself if it already limits
+        idle time.
+    """
+    if issubclass(pool_cls, _IdleLimitedConnectionPool):
+        return pool_cls
+    key = (pool_cls, max_idle_time)
+    if (idle_limited_cls := _idle_limited_pool_classes.get(key)) is None:
+        idle_limited_cls = _idle_limited_pool_classes.setdefault(
+            key,
+            type(
+                f"IdleLimited{pool_cls.__name__}",
+                (_IdleLimitedConnectionPool, pool_cls),
+                {"max_idle_time": max_idle_time},
+            ),
+        )
+    return idle_limited_cls
+
+
+def _limit_idle_time(manager: PoolManager, max_idle_time: float) -> None:
+    """Make every connection pool that ``manager`` creates from now on stop
+    reusing connections idle for longer than ``max_idle_time`` seconds.
+
+    Parameters
+    ----------
+    manager : `urllib3.PoolManager`
+        Pool manager, including a proxy manager, to modify.
+    max_idle_time : `float`
+        Maximum number of seconds a pooled connection may stay idle and still
+        be reused.
+    """
+    pool_classes: dict[str, type[HTTPConnectionPool]] = {
+        scheme: _idle_limited_pool_class(pool_cls, max_idle_time)
+        for scheme, pool_cls in manager.pool_classes_by_scheme.items()
+    }
+    # urllib3 does not annotate pool_classes_by_scheme, and ty infers from its
+    # default value that it can hold only the two default pool classes.
+    manager.pool_classes_by_scheme = pool_classes  # ty: ignore[invalid-assignment]
+
+
 class _TLSHTTPAdapter(HTTPAdapter):
     """An HTTPAdapter that reuses a shared `ssl.SSLContext` across all
     connection pools and loads CA/client certificates once per configuration.
+
+    Pooled connections idle for longer than ``max_idle_time`` seconds are
+    closed instead of reused.
     """
 
-    __attrs__ = [*HTTPAdapter.__attrs__, "_close_connection"]
+    __attrs__ = [*HTTPAdapter.__attrs__, "_close_connection", "_max_idle_time"]
 
     def __init__(
         self,
         *args: Any,
         config: HttpResourcePathConfig | None = None,
         close_connection: bool = False,
+        max_idle_time: float = math.inf,
         **kwargs: Any,
     ) -> None:
         self._close_connection = close_connection
+        self._max_idle_time = max_idle_time
         if config is not None:
             with config._adapter_tls_lock:
                 if config._adapter_ssl_context is None:
@@ -636,11 +767,14 @@ class _TLSHTTPAdapter(HTTPAdapter):
         ssl_context, _, _ = self._get_tls_state()
         pool_kwargs.setdefault("ssl_context", ssl_context)
         super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        _limit_idle_time(self.poolmanager, self._max_idle_time)
 
     def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
         ssl_context, _, _ = self._get_tls_state()
         proxy_kwargs.setdefault("ssl_context", ssl_context)
-        return super().proxy_manager_for(proxy, **proxy_kwargs)
+        manager = super().proxy_manager_for(proxy, **proxy_kwargs)
+        _limit_idle_time(manager, self._max_idle_time)
+        return manager
 
     def build_connection_pool_key_attributes(
         self,
@@ -832,6 +966,7 @@ class SessionStore:
                 max_retries=retries,
                 config=self._config,
                 close_connection=(front_end_conns <= 0),
+                max_idle_time=self._config.idle_connection_timeout,
             ),
         )
 
@@ -851,6 +986,7 @@ class SessionStore:
                 max_retries=retries,
                 config=self._config,
                 close_connection=(back_end_conns <= 0),
+                max_idle_time=self._config.idle_connection_timeout,
             ),
         )
 
@@ -968,6 +1104,14 @@ class HttpResourcePath(ResourcePath):
         and the back end servers.
         Default values: DEFAULT_FRONTEND_PERSISTENT_CONNECTIONS and
         DEFAULT_BACKEND_PERSISTENT_CONNECTIONS.
+
+    - LSST_HTTP_IDLE_CONNECTION_TIMEOUT: number of seconds a persisted
+        connection may stay idle and still be reused. A connection idle for
+        longer is closed and a new one is opened, which avoids waiting for
+        the read timeout on a connection that the network silently dropped,
+        for example while a notebook was left idle.
+        Default value: DEFAULT_IDLE_CONNECTION_TIMEOUT (60 seconds). Set to
+        ``inf`` to reuse idle connections without limit.
 
     - LSST_HTTP_DIGEST: case-insensitive name of the digest algorithm to
         ask the server to compute for every file's content sent to the server

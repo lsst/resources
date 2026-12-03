@@ -11,6 +11,7 @@
 
 import hashlib
 import io
+import math
 import os.path
 import pickle
 import random
@@ -29,7 +30,8 @@ import unittest.mock
 import warnings
 from collections.abc import Callable
 from datetime import UTC
-from threading import Thread
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock, Thread
 from typing import cast
 
 try:
@@ -54,7 +56,9 @@ from lsst.resources.http import (
     HttpResourcePathConfig,
     SessionStore,
     _get_dav_and_server_headers,
+    _IdleLimitedConnectionPool,
     _is_protected,
+    _TLSHTTPAdapter,
 )
 from lsst.resources.tests import GenericReadWriteTestCase, GenericTestCase
 from lsst.resources.utils import _get_num_workers, makeTestTempDir, removeTestTempDir
@@ -1315,6 +1319,22 @@ class HttpResourcePathConfigTestCase(unittest.TestCase):
             config = HttpResourcePathConfig()
             self.assertTrue(config.collect_memory_usage)
 
+    def test_idle_connection_timeout(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            config = HttpResourcePathConfig()
+            self.assertEqual(config.idle_connection_timeout, config.DEFAULT_IDLE_CONNECTION_TIMEOUT)
+        for value, expected in (("2.5", 2.5), ("inf", math.inf)):
+            with unittest.mock.patch.dict(
+                os.environ, {"LSST_HTTP_IDLE_CONNECTION_TIMEOUT": value}, clear=True
+            ):
+                self.assertEqual(HttpResourcePathConfig().idle_connection_timeout, expected)
+        for value in ("invalid", "NaN"):
+            with unittest.mock.patch.dict(
+                os.environ, {"LSST_HTTP_IDLE_CONNECTION_TIMEOUT": value}, clear=True
+            ):
+                with self.assertRaises(ValueError):
+                    HttpResourcePathConfig().idle_connection_timeout
+
     def test_timeout(self):
         # Ensure that when the connect and read timeouts are not specified
         # the default values are stored in the config.
@@ -1928,6 +1948,115 @@ sys.exit(0 if os.waitstatus_to_exitcode(status) == 0 and result == b"1" else 1)
                     self.assertIsNone(pool.cert_file)
                     self.assertIsNone(pool.key_file)
             session.close()
+
+
+class _ConnectionCountingHandler(BaseHTTPRequestHandler):
+    """Serve a fixed body over persistent connections, counting the
+    connections opened and the requests that arrive on a connection idle for
+    longer than ``stale_after`` seconds.
+    """
+
+    protocol_version = "HTTP/1.1"
+    body = b"idle connection test"
+    stale_after = math.inf
+    lock = Lock()
+    connections = 0
+    stale_requests = 0
+
+    def setup(self):
+        super().setup()
+        self.last_response = None
+        with self.lock:
+            type(self).connections += 1
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        if self.last_response is not None and time.monotonic() - self.last_response > self.stale_after:
+            with self.lock:
+                type(self).stale_requests += 1
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.body)))
+        self.end_headers()
+        self.wfile.write(self.body)
+        self.last_response = time.monotonic()
+
+
+class IdleConnectionTestCase(unittest.TestCase):
+    """Test that pooled connections idle for too long are not reused."""
+
+    def setUp(self):
+        handler = type("Handler", (_ConnectionCountingHandler,), {})
+        self.handler = handler
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.server.daemon_threads = True
+        Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/file"
+
+    def tearDown(self):
+        HttpResourcePath._data_session_store.clear()
+        HttpResourcePath._metadata_session_store.clear()
+        self.server.shutdown()
+        self.server.server_close()
+        HttpResourcePath._reload_config()
+
+    def read_with_pauses(self, idle_timeout, pauses):
+        """Read the test resource once, then again after each pause.
+
+        Parameters
+        ----------
+        idle_timeout : `str`
+            Value of LSST_HTTP_IDLE_CONNECTION_TIMEOUT.
+        pauses : `list` [`float`]
+            Seconds to wait before each additional read.
+        """
+        env = {"LSST_HTTP_IDLE_CONNECTION_TIMEOUT": idle_timeout}
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            HttpResourcePath._reload_config()
+            path = ResourcePath(self.url)
+            self.assertEqual(path.read(), self.handler.body)
+            for pause in pauses:
+                time.sleep(pause)
+                self.assertEqual(path.read(), self.handler.body)
+
+    def test_idle_connection_replaced(self):
+        # The second read must not reuse the connection that sat idle.
+        self.handler.stale_after = 0.4
+        self.read_with_pauses("0.1", [0.8])
+        self.assertEqual(self.handler.connections, 2)
+        self.assertEqual(self.handler.stale_requests, 0)
+
+    def test_idle_connection_reused_without_limit(self):
+        self.handler.stale_after = 0.4
+        self.read_with_pauses("inf", [0.8])
+        self.assertEqual(self.handler.connections, 1)
+        self.assertEqual(self.handler.stale_requests, 1)
+
+    def test_busy_connection_reused(self):
+        # The limit applies to the time since a connection was last used,
+        # not to its age, so a connection in steady use is kept well past
+        # the limit.
+        self.read_with_pauses("0.5", [0.1] * 15)
+        self.assertEqual(self.handler.connections, 1)
+
+    def test_pool_classes(self):
+        # Every pool manager of the adapter, including proxy managers and the
+        # one rebuilt when unpickling, creates idle limited pools.
+        def check(manager):
+            self.assertEqual(set(manager.pool_classes_by_scheme), {"http", "https"})
+            for pool_cls in manager.pool_classes_by_scheme.values():
+                self.assertTrue(issubclass(pool_cls, _IdleLimitedConnectionPool))
+                self.assertEqual(pool_cls.max_idle_time, 5.0)
+                self.assertEqual(pool_cls.__mro__.count(_IdleLimitedConnectionPool), 1)
+
+        adapter = _TLSHTTPAdapter(max_idle_time=5.0)
+        check(adapter.poolmanager)
+        proxy_manager = adapter.proxy_manager_for("http://proxy.example.org:3128")
+        check(proxy_manager)
+        self.assertIs(adapter.proxy_manager_for("http://proxy.example.org:3128"), proxy_manager)
+        check(proxy_manager)
+        check(pickle.loads(pickle.dumps(adapter)).poolmanager)
 
 
 class TestContentRange(unittest.TestCase):
