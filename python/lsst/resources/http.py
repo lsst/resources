@@ -27,6 +27,7 @@ import random
 import re
 import ssl
 import stat
+import threading
 from collections.abc import Generator, Iterator
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
@@ -67,6 +68,7 @@ from astropy import units as u
 from requests.adapters import HTTPAdapter
 from requests.auth import AuthBase
 from urllib3.util.retry import Retry
+from urllib3.util.ssl_ import create_urllib3_context
 
 from lsst.utils.timer import time_this
 
@@ -144,7 +146,7 @@ class HttpResourcePathConfig:
     # Default number of connections to persist with both the front end and
     # back end servers.
     DEFAULT_FRONTEND_PERSISTENT_CONNECTIONS: int = 2
-    DEFAULT_BACKEND_PERSISTENT_CONNECTIONS: int = 1
+    DEFAULT_BACKEND_PERSISTENT_CONNECTIONS: int = 0
 
     # Accepted digest algorithms
     ACCEPTED_DIGESTS: list[str] = ["adler32", "md5", "sha-256", "sha-512"]
@@ -165,6 +167,9 @@ class HttpResourcePathConfig:
         self._client_key: str | None = ""
         self._tmpdir_buffersize: tuple[str, int] | None = None
         self._ssl_context: ssl.SSLContext | None = None
+        self._adapter_ssl_context: ssl.SSLContext | None = None
+        self._adapter_tls_configured: set[tuple[Any, Any]] = set()
+        self._adapter_tls_lock = threading.Lock()
 
     @property
     def front_end_connections(self) -> int:
@@ -189,7 +194,7 @@ class HttpResourcePathConfig:
         if self._back_end_connections is not None:
             return self._back_end_connections
 
-        default_pool_size = max(_get_num_workers(), self.DEFAULT_FRONTEND_PERSISTENT_CONNECTIONS)
+        default_pool_size = self.DEFAULT_BACKEND_PERSISTENT_CONNECTIONS
 
         try:
             self._back_end_connections = int(
@@ -513,6 +518,126 @@ class BearerTokenAuth(AuthBase):
         return r
 
 
+class _TLSHTTPAdapter(HTTPAdapter):
+    """An HTTPAdapter that reuses a shared `ssl.SSLContext` across all
+    connection pools and loads CA/client certificates once per configuration.
+    """
+
+    __attrs__ = [*HTTPAdapter.__attrs__, "_close_connection"]
+
+    def __init__(
+        self,
+        *args: Any,
+        config: HttpResourcePathConfig | None = None,
+        close_connection: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        self._close_connection = close_connection
+        if config is not None:
+            with config._adapter_tls_lock:
+                if config._adapter_ssl_context is None:
+                    config._adapter_ssl_context = create_urllib3_context()
+            self._tls_context: ssl.SSLContext | None = config._adapter_ssl_context
+            self._configured_tls: set[tuple[Any, Any]] = config._adapter_tls_configured
+            self._tls_lock: threading.Lock | None = config._adapter_tls_lock
+        else:
+            self._tls_context = create_urllib3_context()
+            self._configured_tls = set()
+            self._tls_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
+    def _get_tls_state(self) -> tuple[ssl.SSLContext, set[tuple[Any, Any]], threading.Lock]:
+        ctx = getattr(self, "_tls_context", None)
+        if ctx is None:
+            ctx = create_urllib3_context()
+            self._tls_context = ctx
+            self._configured_tls = set()
+            self._tls_lock = threading.Lock()
+        lock = getattr(self, "_tls_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._tls_lock = lock
+        return ctx, self._configured_tls, lock
+
+    def _ensure_tls_context(self, verify: bool | str, cert: str | tuple[str, str] | None) -> ssl.SSLContext:
+        ssl_context, configured_tls, tls_lock = self._get_tls_state()
+        cache_key = (verify, cert)
+        if cache_key in configured_tls:
+            return ssl_context
+
+        with tls_lock:
+            if cache_key not in configured_tls:
+                ca_bundle = verify if isinstance(verify, str) else requests.utils.DEFAULT_CA_BUNDLE_PATH
+                if ca_bundle:
+                    if not os.path.exists(ca_bundle):
+                        raise OSError(
+                            f"Could not find a suitable TLS CA certificate bundle, invalid path: {ca_bundle}"
+                        )
+                    if os.path.isdir(ca_bundle):
+                        ssl_context.load_verify_locations(capath=ca_bundle)
+                    else:
+                        ssl_context.load_verify_locations(cafile=ca_bundle)
+                elif hasattr(ssl_context, "load_default_certs"):
+                    ssl_context.load_default_certs()
+
+                if cert:
+                    if isinstance(cert, str):
+                        cert_file, key_file = cert, None
+                    else:
+                        cert_file, key_file = cert
+                    if cert_file and not os.path.exists(cert_file):
+                        raise OSError(f"Could not find the TLS certificate file, invalid path: {cert_file}")
+                    if key_file and not os.path.exists(key_file):
+                        raise OSError(f"Could not find the TLS key file, invalid path: {key_file}")
+                    ssl_context.load_cert_chain(certfile=cert_file, keyfile=key_file)
+
+                configured_tls.add(cache_key)
+
+        return ssl_context
+
+    def init_poolmanager(
+        self, connections: int, maxsize: int, block: bool = False, **pool_kwargs: Any
+    ) -> None:
+        ssl_context, _, _ = self._get_tls_state()
+        pool_kwargs.setdefault("ssl_context", ssl_context)
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+    def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
+        ssl_context, _, _ = self._get_tls_state()
+        proxy_kwargs.setdefault("ssl_context", ssl_context)
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
+
+    def build_connection_pool_key_attributes(
+        self,
+        request: requests.PreparedRequest,
+        verify: bool | str,
+        cert: str | tuple[str, str] | None = None,
+    ) -> Any:
+        host_params, pool_kwargs = super().build_connection_pool_key_attributes(request, verify, cert)
+        pool_dict = cast(dict[str, Any], pool_kwargs)
+        if host_params.get("scheme") == "https":
+            if verify:
+                pool_dict["ssl_context"] = self._ensure_tls_context(verify, cert)
+                for key in ("ca_certs", "ca_cert_dir", "cert_file", "key_file"):
+                    pool_dict.pop(key, None)
+            else:
+                pool_dict["ssl_context"] = None
+        return host_params, pool_kwargs
+
+    def cert_verify(self, conn: Any, url: str, verify: bool | str, cert: Any) -> None:
+        if not url.lower().startswith("https") or not verify:
+            super().cert_verify(conn, url, verify, cert)
+            return
+        # Certificates are loaded once into the shared SSLContext; skip base
+        # cert_verify so it does not re-stat files or set ca_certs/cert_file
+        # on the pool and trigger per-connection reloads in urllib3.
+        self._ensure_tls_context(verify, cert)
+
+    def add_headers(self, request: requests.PreparedRequest, **kwargs: Any) -> None:
+        if getattr(self, "_close_connection", False):
+            request.headers["Connection"] = "close"
+
+
 class SessionStore:
     """Cache a reusable HTTP client session per endpoint.
 
@@ -523,9 +648,6 @@ class SessionStore:
     num_pools : `int`, optional
         Number of connection pools to keep: there is one pool per remote
         host.
-    max_persistent_connections : `int`, optional
-        Maximum number of connections per remote host to persist in each
-        connection pool.
     backoff_min : `float`, optional
         Minimum value of the interval to compute the exponential
         backoff factor when retrying requests (seconds).
@@ -538,7 +660,6 @@ class SessionStore:
         self,
         config: HttpResourcePathConfig,
         num_pools: int = 10,
-        max_persistent_connections: int = 1,
         backoff_min: float = 1.0,
         backoff_max: float = 3.0,
     ) -> None:
@@ -553,14 +674,14 @@ class SessionStore:
         # https://urllib3.readthedocs.io
         self._num_pools: int = num_pools
 
-        # See urllib3 Advanced Usage documentation:
-        # https://urllib3.readthedocs.io/en/stable/advanced-usage.html
-        self._max_persistent_connections: int = max_persistent_connections
-
         # Minimum and maximum values of the interval to compute the exponential
         # backoff factor when retrying requests (seconds).
         self._backoff_min: float = backoff_min
         self._backoff_max: float = backoff_max if backoff_max > backoff_min else backoff_min + 1.0
+
+        # Process ID that initialized the currently cached sessions, used to
+        # discard sessions inherited across os.fork().
+        self._pid: int = os.getpid()
 
     def clear(self) -> None:
         """Destroy all previously created sessions and attempt to close
@@ -595,6 +716,10 @@ class SessionStore:
         Note that "https://www.example.org" and "https://www.example.org:12345"
         will have different sessions since the port number is not identical.
         """
+        if self._pid != (pid := os.getpid()):
+            self.clear()
+            self._pid = pid
+
         root_uri = str(rpath.root_uri())
         if root_uri not in self._sessions:
             # We don't have yet a session for this endpoint: create a new one.
@@ -651,27 +776,35 @@ class SessionStore:
         )
 
         # Persist the specified number of connections to the front end server.
+        front_end_conns = self._config.front_end_connections
         session.mount(
             root_uri,
-            HTTPAdapter(
+            _TLSHTTPAdapter(
                 pool_connections=self._num_pools,
-                pool_maxsize=self._max_persistent_connections,
+                pool_maxsize=max(1, front_end_conns),
                 pool_block=False,
                 max_retries=retries,
+                config=self._config,
+                close_connection=(front_end_conns <= 0),
             ),
         )
 
-        # Do not persist the connections to back end servers which may vary
-        # from request to request. Systematically persisting connections to
-        # those servers may exhaust their capabilities when there are thousands
-        # of simultaneous clients.
+        # By default (back_end_connections == 0), do not persist connections
+        # to back end servers which may vary from request to request and can
+        # be exhausted under thousands of simultaneous clients unless
+        # explicitly enabled via LSST_HTTP_BACKEND_PERSISTENT_CONNECTIONS.
+        # Send Connection: close to prevent reuse and floor pool_maxsize at 1
+        # because urllib3's LifoQueue(maxsize=0) creates an unbounded queue.
+        back_end_conns = self._config.back_end_connections
         session.mount(
             f"{rpath.scheme}://",
-            HTTPAdapter(
+            _TLSHTTPAdapter(
                 pool_connections=self._num_pools,
-                pool_maxsize=0,
+                pool_maxsize=max(1, back_end_conns),
                 pool_block=False,
                 max_retries=retries,
+                config=self._config,
+                close_connection=(back_end_conns <= 0),
             ),
         )
 
@@ -703,6 +836,16 @@ class SessionStore:
             "LSST_HTTP_AUTH_CLIENT_KEY) are initialized. Client authentication is disabled."
         )
         return session
+
+
+def _make_session_store(config: HttpResourcePathConfig) -> SessionStore:
+    """Create a `SessionStore` configured from `HttpResourcePathConfig`."""
+    return SessionStore(
+        config=config,
+        num_pools=200,
+        backoff_min=config.backoff_min,
+        backoff_max=config.backoff_max,
+    )
 
 
 class ActivityCaveat(enum.Enum):
@@ -823,13 +966,7 @@ class HttpResourcePath(ResourcePath):
     # interactions are typically served by the front end servers. We want to
     # keep the connection to the front end servers open, to reduce the cost
     # associated to TCP and TLS handshaking for each new request.
-    _metadata_session_store = SessionStore(
-        config=_config,
-        num_pools=5,
-        max_persistent_connections=_config.front_end_connections,
-        backoff_min=_config.backoff_min,
-        backoff_max=_config.backoff_max,
-    )
+    _metadata_session_store = _make_session_store(_config)
 
     # The data session is used for interaction with the front end servers which
     # typically redirect to the back end servers for serving our PUT and GET
@@ -838,18 +975,7 @@ class HttpResourcePath(ResourcePath):
     # kind of request. Some servers close the connection when redirecting
     # the client to a back end server, for instance when serving a PUT
     # request.
-    _data_session_store = SessionStore(
-        config=_config,
-        num_pools=25,
-        max_persistent_connections=_config.back_end_connections,
-        backoff_min=_config.backoff_min,
-        backoff_max=_config.backoff_max,
-    )
-
-    # Process ID which created the session stores above. We need to store this
-    # to replace sessions created by a parent process and inherited by a
-    # child process after a fork, to avoid confusing the SSL layer.
-    _pid: int = -1
+    _data_session_store = _make_session_store(_config)
 
     # Connector used by a session pool to establish network connections to
     # remote servers. This connector is exclusively used by fsspec file system
@@ -864,39 +990,25 @@ class HttpResourcePath(ResourcePath):
         """Client session to send requests which do not require upload or
         download of data, i.e. mostly metadata requests.
         """
-        session = None
-        if hasattr(self, "_metadata_session"):
-            if HttpResourcePath._pid == os.getpid():
-                session = self._metadata_session
-            else:
-                # The metadata session we have in cache was likely created by
-                # a parent process. Discard all the sessions in that store.
-                self._metadata_session_store.clear()
-
-        # Retrieve a new metadata session.
-        if session is None:
-            HttpResourcePath._pid = os.getpid()
+        pid = os.getpid()
+        if getattr(self, "_metadata_session_pid", -1) == pid and hasattr(self, "_metadata_session"):
+            session = self._metadata_session
+        else:
             session = self._metadata_session_store.get(self)
             self._metadata_session: requests.Session = session
+            self._metadata_session_pid: int = pid
         return _SessionWrapper(session, extra_headers=self._extra_headers)
 
     @property
     def data_session(self) -> _SessionWrapper:
         """Client session for uploading and downloading data."""
-        session = None
-        if hasattr(self, "_data_session"):
-            if HttpResourcePath._pid == os.getpid():
-                session = self._data_session
-            else:
-                # The data session we have in cache was likely created by
-                # a parent process. Discard all the sessions in that store.
-                self._data_session_store.clear()
-
-        # Retrieve a new data session.
-        if session is None:
-            HttpResourcePath._pid = os.getpid()
+        pid = os.getpid()
+        if getattr(self, "_data_session_pid", -1) == pid and hasattr(self, "_data_session"):
+            session = self._data_session
+        else:
             session = self._data_session_store.get(self)
             self._data_session: requests.Session = session
+            self._data_session_pid: int = pid
         return _SessionWrapper(session, extra_headers=self._extra_headers)
 
     def _clear_sessions(self) -> None:
@@ -907,11 +1019,9 @@ class HttpResourcePath(ResourcePath):
         self._metadata_session_store.clear()
         self._data_session_store.clear()
 
-        if hasattr(self, "_metadata_session"):
-            delattr(self, "_metadata_session")
-
-        if hasattr(self, "_data_session"):
-            delattr(self, "_data_session")
+        for attr in ("_metadata_session", "_metadata_session_pid", "_data_session", "_data_session_pid"):
+            if hasattr(self, attr):
+                delattr(self, attr)
 
     def _init_server_properties(self) -> None:
         """Initialize instance variables '_is_webdav' and '_server' by
@@ -986,7 +1096,11 @@ class HttpResourcePath(ResourcePath):
 
         This is an internal method mainly intended for tests.
         """
+        HttpResourcePath._metadata_session_store.clear()
+        HttpResourcePath._data_session_store.clear()
         HttpResourcePath._config = HttpResourcePathConfig()
+        HttpResourcePath._metadata_session_store = _make_session_store(HttpResourcePath._config)
+        HttpResourcePath._data_session_store = _make_session_store(HttpResourcePath._config)
 
     def exists(self) -> bool:
         """Check that a remote HTTP resource exists."""
@@ -1197,23 +1311,22 @@ class HttpResourcePath(ResourcePath):
             The number of bytes to read. Negative or omitted indicates
             that all data should be read.
         """
-        # Use the data session as a context manager to ensure that the
-        # network connections to both the front end and back end servers are
-        # closed after downloading the data.
+        # Use the response as a context manager to ensure that streaming
+        # responses release their connection back to the pool once read.
         log.debug("Reading from remote resource: %s", self.geturl())
         stream = size > 0
         with self.data_session as session:
             with time_this(log, msg="GET %s", args=(self,)):
-                resp = session.get(self.geturl(), stream=stream, timeout=self._config.timeout)
-
-            if resp.status_code != requests.codes.ok:  # 200
-                raise FileNotFoundError(
-                    f"Unable to read resource {self}; status: {resp.status_code} {resp.reason}"
-                )
-            if not stream:
-                return resp.content
-            else:
-                return next(resp.iter_content(chunk_size=size))
+                with session.get(self.geturl(), stream=stream, timeout=self._config.timeout) as resp:
+                    if resp.status_code != requests.codes.ok:  # 200
+                        raise FileNotFoundError(
+                            f"Unable to read resource {self}; status: {resp.status_code} {resp.reason}"
+                        )
+                    if not stream:
+                        data = resp.content
+                    else:
+                        data = next(resp.iter_content(chunk_size=size))
+        return data
 
     def write(self, data: bytes, overwrite: bool = True) -> None:
         """Write the supplied bytes to the new resource.
@@ -1591,16 +1704,10 @@ class HttpResourcePath(ResourcePath):
             A URI to a local POSIX file corresponding to a local temporary
             downloaded copy of the resource.
         """
-        # Use the session as a context manager to ensure that connections
-        # to both the front end and back end servers are closed after the
-        # download operation is finished.
+        # Use the response as a context manager to ensure that the streaming
+        # connection is released back to the pool as soon as the download
+        # operation is finished.
         with self.data_session as session:
-            resp = session.get(self.geturl(), stream=True, timeout=self._config.timeout)
-            if resp.status_code != requests.codes.ok:
-                raise FileNotFoundError(
-                    f"Unable to download resource {self}; status: {resp.status_code} {resp.reason}"
-                )
-
             if tmpdir is None:
                 temp_dir, buffer_size = self._config.tmpdir_buffersize
                 tmpdir = ResourcePath(temp_dir, forceDirectory=True)
@@ -1610,32 +1717,38 @@ class HttpResourcePath(ResourcePath):
             with ResourcePath.temporary_uri(
                 suffix=self.getExtension(), prefix=tmpdir, delete=True
             ) as tmp_uri:
-                expected_length = int(resp.headers.get("Content-Length", "-1"))
-                with time_this(
-                    log,
-                    msg="GET %s [length=%d] to local file %s [chunk_size=%d]",
-                    args=(self, expected_length, tmp_uri, buffer_size),
-                    mem_usage=self._config.collect_memory_usage,
-                    mem_unit=u.mebibyte,
-                ):
-                    content_length = 0
-                    with open(tmp_uri.ospath, "wb", buffering=buffer_size) as tmpFile:
-                        for chunk in resp.iter_content(chunk_size=buffer_size):
-                            tmpFile.write(chunk)
-                            content_length += len(chunk)
+                with session.get(self.geturl(), stream=True, timeout=self._config.timeout) as resp:
+                    if resp.status_code != requests.codes.ok:
+                        raise FileNotFoundError(
+                            f"Unable to download resource {self}; status: {resp.status_code} {resp.reason}"
+                        )
 
-                # Check that the expected and actual content lengths match.
-                # Perform this check only when the contents of the file was not
-                # encoded by the server.
-                if (
-                    "Content-Encoding" not in resp.headers
-                    and expected_length >= 0
-                    and expected_length != content_length
-                ):
-                    raise ValueError(
-                        f"Size of downloaded file does not match value in Content-Length header for {self}: "
-                        f"expecting {expected_length} and got {content_length} bytes"
-                    )
+                    expected_length = int(resp.headers.get("Content-Length", "-1"))
+                    with time_this(
+                        log,
+                        msg="GET %s [length=%d] to local file %s [chunk_size=%d]",
+                        args=(self, expected_length, tmp_uri, buffer_size),
+                        mem_usage=self._config.collect_memory_usage,
+                        mem_unit=u.mebibyte,
+                    ):
+                        content_length = 0
+                        with open(tmp_uri.ospath, "wb", buffering=buffer_size) as tmpFile:
+                            for chunk in resp.iter_content(chunk_size=buffer_size):
+                                tmpFile.write(chunk)
+                                content_length += len(chunk)
+
+                    # Check that the expected and actual content lengths match.
+                    # Perform this check only when the contents of the file
+                    # was not encoded by the server.
+                    if (
+                        "Content-Encoding" not in resp.headers
+                        and expected_length >= 0
+                        and expected_length != content_length
+                    ):
+                        raise ValueError(
+                            "Size of downloaded file does not match value in Content-Length header "
+                            f"for {self}: expecting {expected_length} and got {content_length} bytes"
+                        )
 
                 yield tmp_uri
 
@@ -2343,7 +2456,6 @@ class _SessionWrapper(contextlib.AbstractContextManager):
         self._extra_headers = extra_headers
 
     def __enter__(self) -> _SessionWrapper:
-        self._session.__enter__()
         return self
 
     def __exit__(
@@ -2352,7 +2464,7 @@ class _SessionWrapper(contextlib.AbstractContextManager):
         exc_value: Any,
         traceback: Any,
     ) -> None:
-        return self._session.__exit__(exc_type, exc_value, traceback)
+        return None
 
     def get(
         self,
@@ -2417,3 +2529,18 @@ class _SessionWrapper(contextlib.AbstractContextManager):
             headers = headers | self._extra_headers
 
         return headers
+
+
+def _reset_http_sessions_after_fork() -> None:
+    """Clear inherited HTTP session pools in forked child processes."""
+    pid = os.getpid()
+    HttpResourcePath._metadata_session_store.clear()
+    HttpResourcePath._metadata_session_store._pid = pid
+    HttpResourcePath._data_session_store.clear()
+    HttpResourcePath._data_session_store._pid = pid
+    HttpResourcePath._tcp_connector = None
+    HttpResourcePath._config._adapter_tls_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_http_sessions_after_fork)
