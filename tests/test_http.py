@@ -1239,9 +1239,9 @@ class HttpResourcePathConfigTestCase(unittest.TestCase):
         # LSST_HTTP_DOWNLOAD_STREAMS sets the number of parallel range
         # requests used to download a single file.
         for env, expected in (
-            ({}, 8),
+            ({}, 1),
             ({"LSST_HTTP_DOWNLOAD_STREAMS": "16"}, 16),
-            ({"LSST_HTTP_DOWNLOAD_STREAMS": "junk"}, 8),
+            ({"LSST_HTTP_DOWNLOAD_STREAMS": "junk"}, 1),
             ({"LSST_HTTP_DOWNLOAD_STREAMS": "0"}, 1),
         ):
             with self.subTest(env=env), unittest.mock.patch.dict(os.environ, env, clear=True):
