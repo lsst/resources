@@ -2094,23 +2094,6 @@ class DavClient:
             case _:
                 raise unexpected_status_error("GET (with 'Range' header)", url, resp)
 
-    def _close(self, url: str) -> None:
-        """Signal the server hosting `url` that no more `read_range` requests
-        will be issued, so that the resources allocated for serving those
-        requests can be released.
-
-        This helper method is intended to be overwritten by subclasses that
-        need such functionality according to the behavior of the specific
-        remote storage endpoint.
-
-        Parameters
-        ----------
-        url : `str`
-            Target URL.
-        """
-        # This is a NOP for a generic webDAV server.
-        pass
-
     def _write_response_body_to_file(self, resp: BaseHTTPResponse, filename: str, chunk_size: int) -> int:
         """Write the response body to a local file.
 
@@ -3406,14 +3389,6 @@ class DavClientDCache(DavClientURLSigner):
             f"""after {retry_policy.max_attempts} attempts"""
         )
 
-    @override
-    def _close(self, url: str) -> None:
-        # Docstring inherited.
-
-        # For dCache this is a NOP since `read_range` does not keep the
-        # connection with the dCache pool open.
-        pass
-
 
 class DavClientXrootD(DavClientURLSigner):
     """Client for interacting with a XrootD webDAV server.
@@ -3646,7 +3621,8 @@ class DavClientXrootD(DavClientURLSigner):
         # redirections automatically.
         #
         # The network connection with the redirector and with the backend
-        # file server are left open for later reuse.
+        # file server may be left open for later reuse, according to this
+        # client's configuration.
         range_headers = {"Accept-Encoding": "identity"}
         if end is None:
             range_headers.update({"Range": f"bytes={start}-"})
@@ -3662,15 +3638,6 @@ class DavClientXrootD(DavClientURLSigner):
                 return final_url, resp.data
             case _:
                 raise unexpected_status_error("GET (with 'Range' header)", url, resp)
-
-    @override
-    def _close(self, url: str) -> None:
-        # Docstring inherited.
-
-        # Send a `HEAD` request with a `Connection: close` header to notify
-        # the remote server that we are not sending other GET requests with
-        # `Range` header for this URL.
-        self._request("HEAD", url=url, headers={"Connection": "close"}, redirect=False)
 
     @override
     def exists(self, url: str) -> bool:
@@ -4283,7 +4250,7 @@ class DavRetryPolicy:
         backoff_min = min(backoff_min, backoff_max)
         self._backoff = random.uniform(backoff_min, backoff_max)
         self._backoff_jitter = max(0.0, backoff_jitter)
-        self._max_attempts = max_attempts
+        self._max_attempts = max(max_attempts, 1)
         self._current_attempt = 1
 
     def __iter__(self) -> DavRetryPolicy:

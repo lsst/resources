@@ -252,17 +252,11 @@ class DavRangeReader:
         self.close()
 
     def close(self) -> None:
-        # The client's pool manager will reuse the underlying network
-        # connection. There is nothing specific we need to do here.
+        # There is nothing to do. Depending on its configuration, the client
+        # either already closed the connection to the server after the last
+        # request or the connection is to be left open for later reuse.
         #
-        # If that pool manager is configured to leave the networkf connections
-        # open the connection will be reused, otherwise it will be closed.
-        #
-        # Keeping it open may be beneficial, in particular for XRootD servers
-        # which require to use TLS with the back end servers. Other instances
-        # of this class may use any of those reusable connections to contact
-        # the same back end server, without needing to make the TLS handshake
-        # again.
+        # Subclasses may override this method.
         pass
 
     def geturl(self) -> str:
@@ -438,14 +432,14 @@ class DavDCacheRangeReader(DavRangeReader):
                 self._conn = http.client.HTTPConnection(
                     host=self._host,
                     port=self._port,
-                    timeout=self._client._config.timeout_connect,
+                    timeout=self._client._config.timeout_read,
                     blocksize=self._blocksize,
                 )
             case "https":
                 self._conn = http.client.HTTPSConnection(
                     host=self._host,
                     port=self._port,
-                    timeout=self._client._config.timeout_connect,
+                    timeout=self._client._config.timeout_read,
                     blocksize=self._blocksize,
                     context=self._client._make_ssl_context(),
                 )
@@ -455,6 +449,12 @@ class DavDCacheRangeReader(DavRangeReader):
     @override
     def close(self) -> None:
         if self._conn is not None:
+            # Close the network connection to the dCache pool to notify it that
+            # no more GET requests will be sent.
+            #
+            # This is important so that the pool can immediately release the
+            # mover it specifically created to serve the GET requests of this
+            # range reader.
             try:
                 self._log.debug(f"closing connection to {self.geturl()}")
                 self._conn.close()
@@ -529,27 +529,35 @@ class DavDCacheRangeReader(DavRangeReader):
                 mem_usage=self._client._config.collect_memory_usage,
                 mem_unit=u.mebibyte,
             ):
-                self._conn.request(method, self._request_uri, headers=headers)  # type: ignore
-                resp: http.client.HTTPResponse = self._conn.getresponse()  # type: ignore
-                match resp.status:
-                    case HTTPStatus.TEMPORARY_REDIRECT:
-                        # We got redirected. Reset the current connection and
-                        # go again through the front end server to get
-                        # redirected.
-                        resp.read()
-                        self._log.debug(
-                            "GET request to %s got redirected to %s",
-                            self.geturl(),
-                            resp.getheader("Location"),
-                        )
-                        self._reset_connection()
-                        continue
-                    case _:
-                        # We got a response from the backend server. Return it.
-                        return resp
+                try:
+                    self._conn.request(method, self._request_uri, headers=headers)  # type: ignore
+                    resp: http.client.HTTPResponse = self._conn.getresponse()  # type: ignore
+                    match resp.status:
+                        case HTTPStatus.TEMPORARY_REDIRECT:
+                            # We got redirected. Consume the response body,
+                            # reset the current connection and go again through
+                            # the front end server to get redirected again.
+                            resp.read()
+                            self._log.debug(
+                                "GET request to %s got redirected to %s",
+                                self.geturl(),
+                                resp.getheader("Location"),
+                            )
+                            self._reset_connection()
+                            continue
+                        case _:
+                            # We got a response from the backend server.
+                            # Return it.
+                            return resp
+                except (http.client.HTTPException, OSError):
+                    # We got an error with this request. Reset the connection
+                    # and retry.
+                    self._reset_connection()
+                    continue
 
         raise ValueError(
-            f"Reached maximum number of redirects ({DavDCacheRangeReader.MAX_REDIRECTS}) for {self.geturl()}"
+            f"""Reached maximum number of attempts ({DavDCacheRangeReader.MAX_REDIRECTS}) of request """
+            f"""GET {self.geturl()} with 'Range' header"""
         )
 
     @override
