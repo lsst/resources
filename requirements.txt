@@ -5,9 +5,10 @@ backoff >= 1.10
 boto3 >= 1.13
 botocore >= 1.15
 certifi
-# moto 5.0.0-5.0.3 and 5.2.6 have regressions that break our tests.
+# moto 5.0.0-5.0.3, 5.2.6 and 5.2.7 have regressions that break our tests.
 # 5.2.6: https://github.com/getmoto/moto/issues/10605
-moto >= 4, != 5.0.0, != 5.0.1, != 5.0.2, != 5.0.3, != 5.2.6
+# 5.2.7: https://github.com/getmoto/moto/issues/10674
+moto >= 4, != 5.0.0, != 5.0.1, != 5.0.2, != 5.0.3, != 5.2.6, != 5.2.7
 responses >= 0.12.0
 urllib3 >= 1.25.10
 requests >= 2.26.0
