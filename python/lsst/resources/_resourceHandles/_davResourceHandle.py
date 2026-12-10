@@ -387,7 +387,6 @@ class DavDCacheRangeReader(DavRangeReader):
     # identifier which the client must send when interacting with the back
     # end server. The back end server verifies that that operation identifier
     # is valid, otherwise it redirects the client to the door.
-    MAX_REDIRECTS: int = 3
 
     def __init__(self, client: DavClient, url: str, blocksize: int, log: logging.Logger) -> None:
         super().__init__(client=client, url=url, blocksize=blocksize, log=log)
@@ -467,12 +466,11 @@ class DavDCacheRangeReader(DavRangeReader):
         #
         # This is preferred to send the same HEAD request to the dCache door
         # because retrieving the size from the pool reduces the load on the
-        # door when there are thousands of simultaneous clients openting
+        # door when there are thousands of simultaneous clients creating
         # read handles.
         retry_policy = self._client._make_retry_policy()
         for attempt in retry_policy:
-            resp = self._request("HEAD")
-            resp.read()  # Read and discard response body
+            resp, _ = self._request("HEAD")
             match resp.status:
                 case HTTPStatus.OK:
                     content_length = resp.getheader("Content-Length")
@@ -505,19 +503,28 @@ class DavDCacheRangeReader(DavRangeReader):
             f"""after {retry_policy.max_attempts} attempts"""
         )
 
-    def _request(self, method: str, headers: dict | None = None) -> http.client.HTTPResponse:
+    def _request(self, method: str, headers: dict | None = None) -> tuple[http.client.HTTPResponse, bytes]:
         # If not already done, establish the connection to the back end server.
         if self._conn is None:
             self._reset_connection()
             self._log.debug(f"establishing connection for {self.geturl()}")
 
+        # Note that we don't need to add an 'Authorization' header to the
+        # request to the dCache pool since the redirection URL includes an
+        # UUID which is assigned by the door after authentication.
+        #
+        # That same URL can be used for several requests until the pool
+        # redirects us to the door or until we close the network connection
+        # to the pool.
         headers = {} if headers is None else dict(headers)
-        headers.update({"Host": self._host})
-        for attempt in range(1, DavDCacheRangeReader.MAX_REDIRECTS + 1):
+        headers.update({"Host": f"{self._host}:{self._port}"})
+
+        retry_policy = self._client._make_retry_policy()
+        for attempt in retry_policy:
             self._log.debug(
                 "sending request (attempt %d/%d) %s %s",
                 attempt,
-                DavDCacheRangeReader.MAX_REDIRECTS,
+                retry_policy.max_attempts,
                 method,
                 self.geturl(),
             )
@@ -532,12 +539,12 @@ class DavDCacheRangeReader(DavRangeReader):
                 try:
                     self._conn.request(method, self._request_uri, headers=headers)  # type: ignore
                     resp: http.client.HTTPResponse = self._conn.getresponse()  # type: ignore
+                    response_body: bytes = resp.read()
                     match resp.status:
                         case HTTPStatus.TEMPORARY_REDIRECT:
-                            # We got redirected. Consume the response body,
-                            # reset the current connection and go again through
-                            # the front end server to get redirected again.
-                            resp.read()
+                            # We got redirected. Reset the current connection
+                            # and go again through the dCache door to get
+                            # redirected again to a pool.
                             self._log.debug(
                                 "GET request to %s got redirected to %s",
                                 self.geturl(),
@@ -546,18 +553,17 @@ class DavDCacheRangeReader(DavRangeReader):
                             self._reset_connection()
                             continue
                         case _:
-                            # We got a response from the backend server.
-                            # Return it.
-                            return resp
+                            # We got a response from the pool. Return it.
+                            return resp, response_body
                 except (http.client.HTTPException, OSError):
                     # We got an error with this request. Reset the connection
-                    # and retry.
+                    # with the pool and go again through the door.
                     self._reset_connection()
                     continue
 
         raise ValueError(
-            f"""Reached maximum number of attempts ({DavDCacheRangeReader.MAX_REDIRECTS}) of request """
-            f"""GET {self.geturl()} with 'Range' header"""
+            f"""Reached maximum number of attempts ({retry_policy.max_attempts}) of request """
+            f"""GET {self.geturl()} with 'Range' header without obtaining a satisfactory response"""
         )
 
     @override
@@ -575,15 +581,12 @@ class DavDCacheRangeReader(DavRangeReader):
         }
         retry_policy = self._client._make_retry_policy()
         for attempt in retry_policy:
-            resp = self._request("GET", headers=headers)
+            resp, body = self._request("GET", headers=headers)
             match resp.status:
                 case HTTPStatus.PARTIAL_CONTENT:
-                    # Check the response and retrieve the response body. A body
-                    # with value `None` is a signal that we need to retry the
-                    # request since the response we obtained is not
-                    # as expected.
-                    body = self._read_response_body(resp, self._filesize, range_start, range_end)
-                    if body is not None:
+                    # Verify the headers of the response and check the length
+                    # of the response body is as expected.
+                    if self._response_is_valid(resp, len(body), self._filesize, range_start, range_end):
                         return body
                 case _:
                     # This is an unexpected status code. Discard the
@@ -614,13 +617,14 @@ class DavDCacheRangeReader(DavRangeReader):
             f"""'Range: {headers.get("Range")}' after {retry_policy.max_attempts} attempts"""
         )
 
-    def _read_response_body(
-        self, resp: http.client.HTTPResponse, file_size: int, range_start: int, range_end: int
-    ) -> bytes | None:
-        # Download the response body.
-        body = resp.read()
-        body_length = len(body)
-
+    def _response_is_valid(
+        self,
+        resp: http.client.HTTPResponse,
+        body_length: int,
+        file_size: int,
+        range_start: int,
+        range_end: int,
+    ) -> bool:
         # Check that we got response header `Content-Range` and that it has
         # the expected value.
         request_range_header = f"Range: bytes={range_start}-{range_end}"
@@ -631,7 +635,7 @@ class DavDCacheRangeReader(DavRangeReader):
                 self.geturl(),
                 request_range_header,
             )
-            return None
+            return False
 
         if expected_content_range != content_range:
             self._log.warning(
@@ -642,7 +646,7 @@ class DavDCacheRangeReader(DavRangeReader):
                 expected_content_range,
                 content_range,
             )
-            return None
+            return False
 
         # Check that we got response header `Content-Length` and that it has
         # the expected value.
@@ -652,7 +656,7 @@ class DavDCacheRangeReader(DavRangeReader):
                 self.geturl(),
                 request_range_header,
             )
-            return None
+            return False
 
         expected_content_length = f"{range_end - range_start + 1}"
         if expected_content_length != content_length:
@@ -664,21 +668,21 @@ class DavDCacheRangeReader(DavRangeReader):
                 expected_content_length,
                 content_length,
             )
-            return None
+            return False
 
         # Check that the actual length of the response body matches the value
         # in the response header `Content-Length`.
         if body_length != int(content_length):
             self._log.warning(
                 """Value of 'Content-Length' header in response to request GET %s """
-                """(with header '%s') does not match the actual length of reponse body: """
+                """(with header '%s') does not match the actual length of the reponse body: """
                 """expecting '%d' but got '%s'""",
                 self.geturl(),
                 request_range_header,
                 body_length,
                 content_length,
             )
-            return None
+            return False
 
         self._log.debug("downloaded %d bytes from %s", body_length, self.geturl())
-        return body
+        return True
