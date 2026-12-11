@@ -4265,14 +4265,14 @@ class DavRetryPolicy:
         backoff_min = min(backoff_min, backoff_max)
         self._backoff = random.uniform(backoff_min, backoff_max)
         self._backoff_jitter = max(0.0, backoff_jitter)
-        self._max_attempts = max(max_attempts, 1)
+        self._max_attempts = max(1, max_attempts)
         self._current_attempt = 1
 
     def __iter__(self) -> DavRetryPolicy:
         return self
 
     def __next__(self) -> int:
-        if self._current_attempt > self._max_attempts:
+        if self.retries_exhausted:
             raise StopIteration
 
         current = self._current_attempt
@@ -4288,9 +4288,11 @@ class DavRetryPolicy:
         return self._current_attempt > self._max_attempts
 
     def wait(self) -> None:
-        attempt = max(0, self._current_attempt - 1)
-        time_to_wait = self._backoff * (2**attempt)
-        if self._backoff_jitter > 0.0:
-            time_to_wait += random.uniform(0.0, self._backoff_jitter)
+        # Only wait if we have not yet reached the maximum number of attempts
+        if not self.retries_exhausted:
+            attempt = max(0, self._current_attempt - 1)
+            time_to_wait = self._backoff * (2**attempt)
+            if self._backoff_jitter > 0.0:
+                time_to_wait += random.uniform(0.0, self._backoff_jitter)
 
-        time.sleep(time_to_wait)
+            time.sleep(time_to_wait)
