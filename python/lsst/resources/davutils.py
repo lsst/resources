@@ -135,7 +135,7 @@ def redact_url(url: str) -> str:
     """
     parsed_url = urlparse(url)
     redacted_query: list[tuple[str, str]] = []
-    for (query_key, query_value) in parse_qsl(parsed_url.query):
+    for query_key, query_value in parse_qsl(parsed_url.query):
         match query_key:
             case "authz" | "dcache-http-uuid" | "dcache-http-ref":
                 # A value of "authz" query in the URL can be used for
@@ -1552,13 +1552,13 @@ class DavClient:
                 case _:
                     # This is an unexpected status code. Retry the request.
                     log.warning(
-                        """Unexpected response status %d %s to request HEAD %s """
-                        """[attempt %d/%d]. Retrying...""",
+                        """Unexpected response status %d %s to request HEAD %s """ """[attempt %d/%d]%s""",
                         resp.status,
                         resp.reason,
                         redact_url(url),
                         attempt,
                         retry_policy.max_attempts,
+                        ". Retrying..." if not retry_policy.retries_exhausted else "",
                     )
                     retry_policy.wait()
 
@@ -1648,13 +1648,13 @@ class DavClient:
                 case _:
                     # This is an unexpected status code. Retry the request.
                     log.warning(
-                        """Unexpected response status %d %s to request OPTIONS %s """
-                        """[attempt %d/%d]. Retrying...""",
+                        """Unexpected response status %d %s to request OPTIONS %s """ """[attempt %d/%d]%s""",
                         resp.status,
                         resp.reason,
                         redact_url(url),
                         attempt,
                         retry_policy.max_attempts,
+                        ". Retrying..." if not retry_policy.retries_exhausted else "",
                     )
                     retry_policy.wait()
 
@@ -1704,12 +1704,13 @@ class DavClient:
                     # This is an unexpected status code. Retry the request.
                     log.warning(
                         """Unexpected response status %d %s to request PROPFIND %s """
-                        """[attempt %d/%d]. Retrying...""",
+                        """[attempt %d/%d]%s""",
                         resp.status,
                         resp.reason,
                         redact_url(url),
                         attempt,
                         retry_policy.max_attempts,
+                        ". Retrying..." if not retry_policy.retries_exhausted else "",
                     )
                     retry_policy.wait()
 
@@ -2243,29 +2244,33 @@ class DavClient:
         for attempt in retry_policy:
             try:
                 remote_file_size = self.put(url, data=data, headers=headers)
-                if remote_file_size is not None and remote_file_size != data_size:
+                if remote_file_size is None:
+                    # We could not retrieve the size of the uploaded file
+                    return None
+                elif remote_file_size == data_size:
+                    # Update the file size cache with the size of the file
+                    # we just uploaded.
+                    self._file_size_cache.update_size(url, remote_file_size)
+                    return remote_file_size
+                else:
                     # We could retrieve the size of the remote file but it
                     # does not match the size of input data. Retry this upload.
                     log.warning(
                         """Size of data to upload (%d) and size of uploaded file %s (%d) differ """
-                        """[attempt %d/%d]. Retrying upload...""",
+                        """[attempt %d/%d]%s""",
                         data_size,
                         redact_url(url),
                         remote_file_size,
                         attempt,
                         retry_policy.max_attempts,
+                        ". Retrying..." if not retry_policy.retries_exhausted else "",
                     )
                     retry_policy.wait()
                     continue
 
-                # Update the file size cache with the size of the file
-                # we just uploaded.
-                self._file_size_cache.update_size(url, remote_file_size)
-                return remote_file_size
-
             except Exception as exception:
                 # PUT failed. Retry if possible.
-                if attempt < retry_policy.max_attempts:
+                if not retry_policy.retries_exhausted:
                     log.warning(
                         """Exception \"%s\" raised uploading %d bytes to %s """
                         """[attempt %d/%d]. Retrying upload...""",
@@ -2327,31 +2332,34 @@ class DavClient:
                 try:
                     stream.seek(0, os.SEEK_SET)
                     remote_file_size = self.put(url, data=stream, headers=headers)
-                    if remote_file_size is not None and remote_file_size != local_file_size:
+                    if remote_file_size is None:
+                        return None
+                    elif remote_file_size == local_file_size:
+                        # Update the file size cache with the size of the file
+                        # we just uploaded.
+                        self._file_size_cache.update_size(url, remote_file_size)
+                        return remote_file_size
+                    else:
                         # We could retrieve the size of the remote file but it
                         # does not match the size of the local file. Retry
                         # this upload.
                         log.warning(
                             """Size of local file %s (%d) and size of uploaded file %s (%d) differ """
-                            """[attempt %d/%d]. Retrying upload...""",
+                            """[attempt %d/%d]%s""",
                             filename,
                             local_file_size,
                             redact_url(url),
                             remote_file_size,
                             attempt,
                             retry_policy.max_attempts,
+                            ". Retrying..." if not retry_policy.retries_exhausted else "",
                         )
                         retry_policy.wait()
                         continue
 
-                    # Update the file size cache with the size of the file
-                    # we just uploaded.
-                    self._file_size_cache.update_size(url, remote_file_size)
-                    return remote_file_size
-
                 except Exception as exception:
                     # PUT failed. Retry if possible.
-                    if attempt < retry_policy.max_attempts:
+                    if not retry_policy.retries_exhausted:
                         log.warning(
                             """Exception \"%s\" raised uploading local file %s (%d bytes) to %s """
                             """[attempt %d/%d]. Retrying upload...""",
@@ -2668,16 +2676,16 @@ class DavClient:
                     # This is an unexpected status code. Retry the request.
                     log.warning(
                         """Unexpected response status %d %s to request GET %s """
-                        """(with header 'Range: %s') [attempt %d/%d]. Retrying...""",
+                        """(with header 'Range: %s') [attempt %d/%d]%s""",
                         resp.status,
                         resp.reason,
                         redact_url(url),
                         headers.get("Range"),
                         attempt,
                         retry_policy.max_attempts,
+                        ". Retrying..." if not retry_policy.retries_exhausted else "",
                     )
                     retry_policy.wait()
-                    continue
 
         # We exhausted the maximum number of attempts.
         raise ValueError(
@@ -3388,15 +3396,15 @@ class DavClientDCache(DavClientURLSigner):
                 case _:
                     # This is an unexpected status code. Retry the request.
                     log.warning(
-                        "Unexpected response status %d %s to request HEAD %s [attempt %d/%d]. Retrying...",
+                        "Unexpected response status %d %s to request HEAD %s [attempt %d/%d]%s",
                         resp.status,
                         resp.reason,
                         redact_url(url),
                         attempt,
                         retry_policy.max_attempts,
+                        ". Retrying..." if not retry_policy.retries_exhausted else "",
                     )
                     retry_policy.wait()
-                    continue
 
         # We exhausted the maximum number of attempts.
         raise ValueError(
@@ -3443,42 +3451,44 @@ class DavClientXrootD(DavClientURLSigner):
         # get redirected to the backend.
         frontend_headers = {} if headers is None else dict(headers)
         frontend_headers.update({"Content-Length": "0", "Expect": "100-continue"})
-        for attempt in range(max_attempts := 3):
+        retry_policy = self._make_retry_policy()
+        for attempt in retry_policy:
             resp = self._put(url, headers=frontend_headers, body=b"", redirect=False)
-            if resp.status in (
-                HTTPStatus.OK,
-                HTTPStatus.CREATED,
-                HTTPStatus.NO_CONTENT,
-            ):
-                redirect_url = url
-                break
-            elif resp.status in resp.REDIRECT_STATUSES:
-                redirect_url = redirect_location("PUT", url, resp)
-                break
-            elif resp.status == HTTPStatus.LOCKED:
-                # Sometimes XRootD servers respond with status code LOCKED and
-                # response body of the form:
-                #
-                # "Output file /path/to/file is already opened by 1 writer;
-                # open denied."
-                #
-                # If we get such a response, try again, unless we reached
-                # the maximum number of attempts.
-                if attempt == max_attempts - 1:
-                    raise ValueError(
-                        f"""Unexpected response to HTTP request PUT {resp.geturl()}: status {resp.status} """
-                        f"""{resp.reason} [{resp.data.decode()}] after {max_attempts} attempts"""
-                    )
-
-                # Wait a bit and try again
-                log.warning(
-                    f"""got unexpected response status {HTTPStatus.LOCKED} Locked for PUT {resp.geturl()} """
-                    f"""(attempt {attempt}/{max_attempts}), retrying..."""
-                )
-                time.sleep((attempt + 1) * 0.100)
-                continue
-            else:
-                raise unexpected_status_error("PUT", url, resp)
+            match resp.status:
+                case HTTPStatus.OK | HTTPStatus.CREATED | HTTPStatus.NO_CONTENT:
+                    redirect_url = url
+                    break
+                case status if status in resp.REDIRECT_STATUSES:
+                    redirect_url = redirect_location("PUT", url, resp)
+                    break
+                case HTTPStatus.LOCKED:
+                    # Sometimes XRootD servers respond with status code LOCKED
+                    # and response body of the form:
+                    #
+                    # "Output file /path/to/file is already opened by 1 writer;
+                    # open denied."
+                    #
+                    # If we get such a response, try again, unless we reached
+                    # the maximum number of attempts.
+                    if not retry_policy.retries_exhausted:
+                        log.warning(
+                            """Unexpected response status %d Locked to request PUT %s [attempt %d/%d]. """
+                            """Retrying...""",
+                            resp.status,
+                            redact_url(url),
+                            attempt,
+                            retry_policy.max_attempts,
+                        )
+                        retry_policy.wait()
+                        continue
+                    else:
+                        raise ValueError(
+                            f"""Unexpected response to HTTP request PUT {redact_url(url)}: """
+                            f"""status {resp.status} {resp.reason} [{resp.data.decode()}] after """
+                            f"""{retry_policy.max_attempts} attempts"""
+                        )
+                case _:
+                    raise unexpected_status_error("PUT", url, resp)
 
         # We were redirected to a backend server. Upload the file contents to
         # its final destination.
