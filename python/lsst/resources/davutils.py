@@ -51,8 +51,15 @@ except ImportError:
 import yaml
 from astropy import units as u
 from urllib3 import PoolManager, make_headers
+from urllib3.exceptions import (
+    ConnectTimeoutError,
+    IncompleteRead,
+    NewConnectionError,
+    ProtocolError,
+)
 from urllib3.response import BaseHTTPResponse
 from urllib3.util import Retry, Timeout, Url, parse_url
+from urllib3.util.retry import RequestHistory
 
 from lsst.utils.logging import getLogger
 from lsst.utils.timer import time_this
@@ -847,8 +854,19 @@ class DavFileSizeCache:
                 return None
 
 
+def file_not_found_error(url: str) -> Exception:
+    """Return a FileNotFoundError exception.
+
+    Parameters
+    ----------
+    url : `str`
+        The URL that cause the error.
+    """
+    return FileNotFoundError(f"No file found at {redact_url(url)}")
+
+
 def unexpected_status_error(method: str, url: str, resp: BaseHTTPResponse) -> Exception:
-    """Raise an exception from `resp`.
+    """Return an exception from `resp`.
 
     Parameters
     ----------
@@ -889,13 +907,44 @@ def redirect_location(method: str, url: str, resp: BaseHTTPResponse) -> str:
     ValueError
         Raised if ``resp`` has no ``Location`` header.
     """
-    location = resp.headers.get("Location")
-    if location is None:
+    if (location := resp.headers.get("Location")) is not None:
+        return location
+    else:
         raise ValueError(
             f"Redirect response to HTTP request {method} {redact_url(url)} has no Location header: "
             f"{resp.status} {resp.reason}"
         )
-    return location
+
+
+def content_length(method: str, url: str, resp: BaseHTTPResponse) -> int:
+    """Return the value of the 'Content-Length' header of a response.
+
+    Parameters
+    ----------
+    method : `str`
+        The method of the request.
+    url : `str`
+        The URL of the request.
+    resp : `BaseHTTPResponse`
+        The response to the request.
+
+    Returns
+    -------
+    length : `int`
+        Value of the ``Content-Length`` header of ``resp``.
+
+    Raises
+    ------
+    ValueError
+        Raised if ``resp`` has no ``Content-Length`` header.
+    """
+    if (length := resp.headers.get("Content-Length")) is not None:
+        return int(length)
+    else:
+        raise ValueError(
+            f"Response to HTTP request {method} {redact_url(url)} has no 'Content-Length' header: "
+            f"{resp.status} {resp.reason}"
+        )
 
 
 class DavClient:
@@ -1113,7 +1162,13 @@ class DavClient:
         if len(resp.retries.history) == 0:
             return default_url
 
-        return str(resp.retries.history[-1].redirect_location)
+        # Check that the last entry in the request's retry history is
+        # actually a redirection.
+        last_history: RequestHistory = resp.retries.history[-1]
+        if last_history.redirect_location is not None:
+            return last_history.redirect_location
+
+        return default_url
 
     def _rewrite_url_for_frontend(self, url: str) -> str:
         """Return a URL to reach one of the frontend servers that serves
@@ -1216,22 +1271,81 @@ class DavClient:
         if pool_manager is None:
             pool_manager = self._pool_manager
 
-        with time_this(
-            log,
-            msg="%s %s",
-            args=(method, url),
-            mem_usage=self._config.collect_memory_usage,
-            mem_unit=u.mebibyte,
-        ):
-            return pool_manager.request(
-                method,
-                url,
-                body=body,
-                headers=headers,
-                preload_content=preload_content,
-                redirect=redirect,
-                **kwargs,
-            )
+        retry_policy = self._make_retry_policy()
+        for attempt in retry_policy:
+            with time_this(
+                log,
+                msg="%s %s",
+                args=(method, url),
+                mem_usage=self._config.collect_memory_usage,
+                mem_unit=u.mebibyte,
+            ):
+                try:
+                    # `pool_manager` is configured to retry requests under
+                    # some conditions. When it returns, the request has
+                    # already been retried if that was needed.
+                    #
+                    # Note that `urlib3` automatically rewinds the body before
+                    # retrying the request.
+                    return pool_manager.request(
+                        method,
+                        url,
+                        body=body,
+                        headers=headers,
+                        preload_content=preload_content,
+                        redirect=redirect,
+                        **kwargs,
+                    )
+                except (
+                    ConnectTimeoutError,
+                    IncompleteRead,
+                    NewConnectionError,
+                    OSError,
+                    ProtocolError,
+                ) as err:
+                    log.warning(
+                        "Error sending HTTP request %s %s [attempt %d/%d]: %s",
+                        method,
+                        redact_url(url),
+                        attempt,
+                        retry_policy.max_attempts,
+                        str(err),
+                    )
+                    if retry_policy.retries_exhausted:
+                        raise
+
+                    # Retry this request but first rewind the request body
+                    # so that the entire original body is used. This is
+                    # particularly important for 'PUT' requests to avoid
+                    # partial uploads.
+                    body = self._rewind_body(body)
+                    retry_policy.wait()
+                    log.warning("Retrying...")
+                    continue
+
+        raise ValueError(
+            f"""Could not get a satisfactory response to request {method} {redact_url(url)} after """
+            f"""{retry_policy.max_attempts} attempts. Giving up."""
+        )
+
+    def _rewind_body(self, body: BinaryIO | bytes | str | None = None) -> BinaryIO | bytes | str | None:
+        """Reset `body` to its position zero so that a retried request always
+        uses the entire body.
+
+        Parameters
+        ----------
+        body : `BinaryIO | bytes | str`, optional
+            Request body.
+
+        Returns
+        -------
+        body: `BinaryIO | bytes | str | None`
+            Body reset to its zero position.
+        """
+        if (body_seek := getattr(body, "seek", None)) is not None:
+            body_seek(0)
+
+        return body
 
     def _options(
         self,
@@ -1541,32 +1655,14 @@ class DavClient:
             just return the response.
         """
         headers = {} if headers is None else dict(headers)
-        retry_policy = self._make_retry_policy()
-        for attempt in retry_policy:
-            resp = self._head(url=url, headers=headers)
-            match resp.status:
-                case HTTPStatus.OK:
-                    return resp
-                case HTTPStatus.NOT_FOUND:
-                    raise FileNotFoundError(f"No file found at {redact_url(url)}")
-                case _:
-                    # This is an unexpected status code. Retry the request.
-                    log.warning(
-                        """Unexpected response status %d %s to request HEAD %s """ """[attempt %d/%d]%s""",
-                        resp.status,
-                        resp.reason,
-                        redact_url(url),
-                        attempt,
-                        retry_policy.max_attempts,
-                        ". Retrying..." if not retry_policy.retries_exhausted else "",
-                    )
-                    retry_policy.wait()
-
-        # We exhausted the maximum number of attempts.
-        raise ValueError(
-            f"""Could not get a satisfactory response to request HEAD {redact_url(url)} """
-            f"""after {retry_policy.max_attempts} attempts"""
-        )
+        resp = self._head(url=url, headers=headers)
+        match resp.status:
+            case HTTPStatus.OK:
+                return resp
+            case HTTPStatus.NOT_FOUND:
+                raise file_not_found_error(url)
+            case _:
+                raise unexpected_status_error("HEAD", url, resp)
 
     def get(
         self,
@@ -1611,7 +1707,7 @@ class DavClient:
             case HTTPStatus.OK | HTTPStatus.PARTIAL_CONTENT:
                 return self._get_response_url(resp, default_url=url), resp
             case HTTPStatus.NOT_FOUND:
-                raise FileNotFoundError(f"No file found at {resp.geturl()}")
+                raise file_not_found_error(url)
             case status if status in resp.REDIRECT_STATUSES and not redirect:
                 # This response is a redirection but we are asked not to
                 # follow redirections, so return this response as is.
@@ -1639,30 +1735,12 @@ class DavClient:
             Response to the request as received from the server.
         """
         headers = {} if headers is None else dict(headers)
-        retry_policy = self._make_retry_policy()
-        for attempt in retry_policy:
-            resp = self._options(url=url, headers=headers)
-            match resp.status:
-                case HTTPStatus.OK | HTTPStatus.CREATED:
-                    return resp
-                case _:
-                    # This is an unexpected status code. Retry the request.
-                    log.warning(
-                        """Unexpected response status %d %s to request OPTIONS %s """ """[attempt %d/%d]%s""",
-                        resp.status,
-                        resp.reason,
-                        redact_url(url),
-                        attempt,
-                        retry_policy.max_attempts,
-                        ". Retrying..." if not retry_policy.retries_exhausted else "",
-                    )
-                    retry_policy.wait()
-
-        # We exhausted the maximum number of attempts.
-        raise ValueError(
-            f"""Could not get a satisfactory response to request OPTIONS {redact_url(url)} """
-            f"""after {retry_policy.max_attempts} attempts"""
-        )
+        resp = self._options(url=url, headers=headers)
+        match resp.status:
+            case HTTPStatus.OK | HTTPStatus.CREATED:
+                return resp
+            case _:
+                raise unexpected_status_error("OPTIONS", url, resp)
 
     def propfind(
         self,
@@ -1693,32 +1771,12 @@ class DavClient:
                 "Content-Length": str(len(body)),
             }
         )
-
-        retry_policy = self._make_retry_policy()
-        for attempt in retry_policy:
-            resp = self._propfind(url=url, headers=headers, body=body)
-            match resp.status:
-                case HTTPStatus.MULTI_STATUS | HTTPStatus.NOT_FOUND:
-                    return resp
-                case _:
-                    # This is an unexpected status code. Retry the request.
-                    log.warning(
-                        """Unexpected response status %d %s to request PROPFIND %s """
-                        """[attempt %d/%d]%s""",
-                        resp.status,
-                        resp.reason,
-                        redact_url(url),
-                        attempt,
-                        retry_policy.max_attempts,
-                        ". Retrying..." if not retry_policy.retries_exhausted else "",
-                    )
-                    retry_policy.wait()
-
-        # We exhausted the maximum number of attempts.
-        raise ValueError(
-            f"""Could not get a satisfactory response to request PROPFIND {redact_url(url)} """
-            f"""after {retry_policy.max_attempts} attempts"""
-        )
+        resp = self._propfind(url=url, headers=headers, body=body)
+        match resp.status:
+            case HTTPStatus.MULTI_STATUS | HTTPStatus.NOT_FOUND:
+                return resp
+            case _:
+                raise unexpected_status_error("PROPFIND", url, resp)
 
     def put(
         self,
@@ -1822,7 +1880,12 @@ class DavClient:
         """Return the URL of a temporary file based on `url`."""
         parent_url, basename = self._split_parent_and_basename(url)
         temporary_basename = self._get_temporary_basename(basename=basename, prefix=prefix)
-        return f"{parent_url}/{temporary_basename}"
+
+        if parent_url[-1] != "/":
+            return f"{parent_url}/{temporary_basename}"
+        else:
+            # The path of `parent_url` is '/' so no separator is needed.
+            return f"{parent_url}{temporary_basename}"
 
     def exists(self, url: str) -> bool:
         """Return True if a file or directory exists at `url`.
@@ -2016,7 +2079,7 @@ class DavClient:
             case HTTPStatus.MULTI_STATUS:
                 pass
             case HTTPStatus.NOT_FOUND:
-                raise FileNotFoundError(f"No directory found at {resp.geturl()}")
+                raise FileNotFoundError(f"No directory found at {redact_url(url)}")
             case _:
                 raise unexpected_status_error("PROPFIND", url, resp)
 
@@ -2268,25 +2331,11 @@ class DavClient:
                     retry_policy.wait()
                     continue
 
-            except Exception as exception:
-                # PUT failed. Retry if possible.
-                if not retry_policy.retries_exhausted:
-                    log.warning(
-                        """Exception \"%s\" raised uploading %d bytes to %s """
-                        """[attempt %d/%d]. Retrying upload...""",
-                        str(exception),
-                        data_size,
-                        redact_url(url),
-                        attempt,
-                        retry_policy.max_attempts,
-                    )
-                    retry_policy.wait()
-                    continue
-                else:
-                    # Remove the uploaded file (if any) to avoid leaving
-                    # empty or incomplete files on the server.
-                    self.delete(url)
-                    raise exception
+            except Exception:
+                # Remove the uploaded file (if any) to avoid leaving
+                # empty or incomplete files on the server.
+                self.delete(url)
+                raise
 
         # We exhausted the maximum number of attempts.
         raise ValueError(
@@ -2357,26 +2406,11 @@ class DavClient:
                         retry_policy.wait()
                         continue
 
-                except Exception as exception:
-                    # PUT failed. Retry if possible.
-                    if not retry_policy.retries_exhausted:
-                        log.warning(
-                            """Exception \"%s\" raised uploading local file %s (%d bytes) to %s """
-                            """[attempt %d/%d]. Retrying upload...""",
-                            str(exception),
-                            filename,
-                            local_file_size,
-                            redact_url(url),
-                            attempt,
-                            retry_policy.max_attempts,
-                        )
-                        retry_policy.wait()
-                        continue
-                    else:
-                        # Remove the uploaded file (if any) to avoid leaving
-                        # empty or incomplete files on the server.
-                        self.delete(url)
-                        raise exception
+                except Exception:
+                    # Remove the uploaded file (if any) to avoid leaving
+                    # empty or incomplete files on the server.
+                    self.delete(url)
+                    raise
 
             # We exhausted the maximum number of attempts.
             raise ValueError(
@@ -2406,7 +2440,7 @@ class DavClient:
         """
         stat = self.stat(url)
         if not stat.exists:
-            raise FileNotFoundError(f"No file found at {url}")
+            raise file_not_found_error(url)
 
         return stat.checksums if stat.is_file else {}
 
@@ -2490,7 +2524,7 @@ class DavClient:
             case HTTPStatus.CREATED | HTTPStatus.NO_CONTENT:
                 self._file_size_cache.invalidate(destination_url)
             case HTTPStatus.NOT_FOUND:
-                raise FileNotFoundError(f"No file found at {source_url}")
+                raise file_not_found_error(source_url)
             case _:
                 raise ValueError(
                     f"Could not copy {resp.geturl()} to {destination_url}: status {resp.status} {resp.reason}"
@@ -2554,7 +2588,7 @@ class DavClient:
             case HTTPStatus.OK | HTTPStatus.CREATED | HTTPStatus.NO_CONTENT:
                 self._file_size_cache.invalidate(destination_url)
             case HTTPStatus.NOT_FOUND:
-                raise FileNotFoundError(f"No file found at {source_url}")
+                raise file_not_found_error(source_url)
             case _:
                 raise ValueError(
                     f"""Could not move file {resp.geturl()} to {destination_url}: status {resp.status} """
@@ -2597,33 +2631,6 @@ class DavClient:
         """
         raise NotImplementedError(f"URL signing is not supported by server for {self}")
 
-    def _get_response_header(self, resp: BaseHTTPResponse, method: str, header: str) -> str:
-        """Return the value of response header `header` that is expected to be
-        present in the HTTP response `resp`.
-
-        Parameters
-        ----------
-        resp : `HTTPResponse`
-            Response to inspect extract the header value from.
-        method : `str`
-            Method used in the request that originated this reponse.
-        header : `str`
-            Header to look for in the response.
-
-        Returns
-        -------
-        value : `str`
-            The value of the `header` header found in `resp`, if present.
-            If not present, this method raises an exception.
-        """
-        if (value := resp.headers.get(header)) is not None:
-            return value
-        else:
-            raise ValueError(
-                f"Expecting {header} header in response to {method} {resp.geturl()} with status "
-                f"{resp.status} {resp.reason} but could not find it"
-            )
-
     def _get_backend_url(self, url: str) -> str:
         """Return the URL of a file at the back end server. This method helps
         determining what is the back end server that serves the file at `url`
@@ -2653,45 +2660,25 @@ class DavClient:
             "Accept-Encoding": "identity",
             "Range": "bytes=0-0",
         }
-
-        retry_policy = self._make_retry_policy()
-        for attempt in retry_policy:
-            resp = self._get(url, headers=headers, redirect=False, preload_content=True)
-            match resp.status:
-                case HTTPStatus.PARTIAL_CONTENT:
-                    # We received the byte range requested without getting
-                    # redirected. There is not back end server.
-                    return url
-                case status if status in resp.REDIRECT_STATUSES:
-                    # We were redirected to the back end server. Extract and
-                    # return the redirection URL.
-                    return self._get_response_header(resp, "GET", "Location")
-                case HTTPStatus.NOT_FOUND:
-                    # There is no file at this URL
-                    raise FileNotFoundError(f"No file found at {url}")
-                case HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE:
-                    # The file is empty, so we did not get the back end URL.
-                    return url
-                case _:
-                    # This is an unexpected status code. Retry the request.
-                    log.warning(
-                        """Unexpected response status %d %s to request GET %s """
-                        """(with header 'Range: %s') [attempt %d/%d]%s""",
-                        resp.status,
-                        resp.reason,
-                        redact_url(url),
-                        headers.get("Range"),
-                        attempt,
-                        retry_policy.max_attempts,
-                        ". Retrying..." if not retry_policy.retries_exhausted else "",
-                    )
-                    retry_policy.wait()
-
-        # We exhausted the maximum number of attempts.
-        raise ValueError(
-            f"""Could not get a satisfactory response to request GET {redact_url(url)} with header """
-            f"""'Range: {headers.get("Range")}' after {retry_policy.max_attempts} attempts"""
-        )
+        resp = self._get(url, headers=headers, redirect=False, preload_content=True)
+        match resp.status:
+            case HTTPStatus.PARTIAL_CONTENT:
+                # We received the byte range requested without getting
+                # redirected. There is no back end server.
+                return url
+            case status if status in resp.REDIRECT_STATUSES:
+                # We were redirected to the back end server. Extract and
+                # return the redirection URL.
+                return redirect_location("GET", url, resp)
+            case HTTPStatus.NOT_FOUND:
+                # There is no file at this URL
+                raise file_not_found_error(url)
+            case HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE:
+                # The file exists but is empty, so we did not get the back
+                # end URL.
+                return url
+            case _:
+                raise unexpected_status_error("GET (with 'Range' header)", url, resp)
 
     def _make_retry_policy(self) -> DavRetryPolicy:
         return DavRetryPolicy(
@@ -2908,21 +2895,21 @@ class DavClientURLSigner(DavClient):
         #
         # as a performance marker while XRootD returns "404 Not Found" as the
         # response status. We need to check before we send the "COPY" request.
+        redacted_src_url = redact_url(source_url)
+        redacted_dst_url = redact_url(destination_url)
         resp = self.head(source_url)
         match resp.status:
             case HTTPStatus.OK:
-                pass
+                source_size = content_length("HEAD", source_url, resp)
             case HTTPStatus.NOT_FOUND:
-                raise FileNotFoundError(f"No file found at {source_url}")
+                raise file_not_found_error(source_url)
             case _:
-                raise ValueError(
-                    f"Unexpected response to request HEAD {source_url}: {resp.status} {resp.reason}"
-                )
+                raise unexpected_status_error("HEAD", source_url, resp)
 
         # To implement COPY we use dCache's third-party copy mechanism
         # documented at:
         #
-        #    https://www.dcache.org/manuals/UserGuide-10.2/webdav.shtml#third-party-transfers
+        #    https://www.dcache.org/manuals/UserGuide-11.2/webdav.shtml#third-party-transfers
         #
         # The reason is that dCache does not correctly implement webDAV's COPY
         # method. See https://github.com/dCache/dcache/issues/6950
@@ -2953,11 +2940,11 @@ class DavClientURLSigner(DavClient):
                 case HTTPStatus.ACCEPTED:
                     pass
                 case HTTPStatus.NOT_FOUND:
-                    raise FileNotFoundError(f"No file found at {source_url}")
+                    raise file_not_found_error(source_url)
                 case _:
                     raise ValueError(
-                        f"""Unable to copy resource {source_url} to {destination_url} via COPY request: """
-                        f"""status {resp.status} {resp.reason}"""
+                        f"""Unable to copy resource {redacted_src_url} to {redacted_dst_url} via COPY """
+                        f"""request: status {resp.status} {resp.reason}"""
                     )
 
             # Analyse the response to the COPY request that the server has
@@ -2967,7 +2954,7 @@ class DavClientURLSigner(DavClient):
             if content_type != "text/perf-marker-stream" and content_type != "text/plain":
                 raise ValueError(
                     f"""Unexpected Content-Type {content_type} in response to COPY request from """
-                    f"""{source_url} to {destination_url}"""
+                    f"""{redacted_src_url} to {redacted_dst_url}"""
                 )
 
             # Read the performance markers in the response body until we get
@@ -2979,16 +2966,40 @@ class DavClientURLSigner(DavClient):
                 marker = marker.rstrip("\n")
                 if marker == "":  # EOF
                     raise ValueError(
-                        f"""Copying file from {source_url} to {destination_url} failed: """
-                        """could not get response from server"""
+                        f"""Copying file from {redacted_src_url} to {redacted_dst_url} failed: """
+                        """could not get 'success' performance marker in response from server"""
                     )
                 elif marker.startswith("failure:"):
                     raise ValueError(
-                        f"""Copying file from {source_url} to {destination_url} failed with error: """
+                        f"""Copying file from {redacted_src_url} to {redacted_dst_url} failed with error: """
                         f"""{marker}"""
                     )
                 elif marker.startswith("success:"):
-                    return
+                    # Copy operation completed
+                    break
+
+            # We consumed all the performance makers in the server's response
+            # to the COPY request. Check that the destination file actually
+            # exists.
+            resp = self._head(destination_url)
+            match resp.status:
+                case HTTPStatus.OK:
+                    destination_size = content_length("HEAD", destination_url, resp)
+                    if destination_size == source_size:
+                        return None
+                    else:
+                        raise ValueError(
+                            f"""Size of destination file {redacted_dst_url} ({destination_size}) """
+                            f"""does not match size of source file {redacted_src_url} ({source_size}) """
+                            """after a COPY request"""
+                        )
+                case HTTPStatus.NOT_FOUND:
+                    raise FileNotFoundError(
+                        f"""Destination file at {redacted_dst_url} copied from {redacted_src_url} """
+                        """does not exist"""
+                    )
+                case _:
+                    raise unexpected_status_error("HEAD", destination_url, resp)
         finally:
             resp.drain_conn()
 
@@ -3316,101 +3327,55 @@ class DavClientDCache(DavClientURLSigner):
         frontend_headers = {} if headers is None else dict(headers)
         frontend_headers.update(range_headers)
 
-        retry_policy = self._make_retry_policy()
-        for attempt in retry_policy:
-            # Send the GET request to the dCache door but don't follow
-            # redirections automatically. We need to be able to add a
-            # `Connection: close` request header when sending the request to
-            # the dCache pool we will be redirected to.
-            final_url, resp = self.get(url, headers=frontend_headers, redirect=False)
-            match resp.status:
-                case HTTPStatus.PARTIAL_CONTENT:
-                    return final_url, resp.data
-                case status if status in resp.REDIRECT_STATUSES:
-                    pass
-                case _:
-                    # This is an unexpected status code. Retry the request.
-                    log.warning(
-                        """Unexpected response status %d %s to request GET %s """
-                        """(with header 'Range: %s') [attempt %d/%d]""",
-                        resp.status,
-                        resp.reason,
-                        redact_url(url),
-                        range_headers.get("Range"),
-                        attempt,
-                        retry_policy.max_attempts,
-                    )
-                    retry_policy.wait()
-                    continue
+        # Send the GET request to the dCache door but don't follow
+        # redirections automatically. We need to be able to add a
+        # `Connection: close` request header when sending the request to
+        # the dCache pool we will be redirected to.
+        method = "GET (with 'Range' header)"
+        final_url, resp = self.get(url, headers=frontend_headers, redirect=False)
+        match resp.status:
+            case HTTPStatus.PARTIAL_CONTENT:
+                return final_url, resp.data
+            case HTTPStatus.NOT_FOUND:
+                raise file_not_found_error(url)
+            case status if status in resp.REDIRECT_STATUSES:
+                # We were redirected to the pool. Follow the redirection.
+                pass
+            case _:
+                raise unexpected_status_error(method, url, resp)
 
-            # We were redirected to the dCache pool. Follow the redirection and
-            # add a `Connection: close` header to notify the mover to stop its
-            # execution after serving this request.
-            backend_headers = {} if headers is None else dict(headers)
-            backend_headers.update(range_headers)
-            backend_headers.update({"Connection": "close"})
+        # We were redirected to the dCache pool. Follow the redirection and
+        # add a `Connection: close` header to notify the mover to stop its
+        # execution after serving this request.
+        backend_headers = {} if headers is None else dict(headers)
+        backend_headers.update(range_headers)
+        backend_headers.update({"Connection": "close"})
 
-            redirect_url = redirect_location("GET (with 'Range' header)", url, resp)
-            _, resp = self.get(redirect_url, headers=backend_headers, redirect=True)
-            match resp.status:
-                case HTTPStatus.PARTIAL_CONTENT:
-                    # Return the door URL so that subsequent requests (if any)
-                    # go through the dCache door instead first of going
-                    # directly to the pool since we asked the mover to be
-                    # stopped.
-                    return url, resp.data
-                case _:
-                    # This is an unexpected status code. Retry the request.
-                    log.warning(
-                        """Unexpected response status %d %s to request GET %s """
-                        """(with header 'Range: %s') to dCache pool [attempt %d/%d]""",
-                        resp.status,
-                        resp.reason,
-                        redact_url(redirect_url),
-                        range_headers.get("Range"),
-                        attempt,
-                        retry_policy.max_attempts,
-                    )
-                    retry_policy.wait()
-                    continue
-
-        # We exhausted the maximum number of attempts.
-        raise ValueError(
-            f"""Could not get a satisfactory response to request GET {redact_url(url)} with header """
-            f"""'Range: {range_headers.get("Range")}' after {retry_policy.max_attempts} attempts"""
-        )
+        redirect_url = redirect_location(method, url, resp)
+        _, resp = self.get(redirect_url, headers=backend_headers, redirect=True)
+        match resp.status:
+            case HTTPStatus.PARTIAL_CONTENT:
+                # Return the door URL so that subsequent requests (if any)
+                # go through the dCache door instead of going directly
+                # to the pool since we asked the mover to be stopped.
+                return url, resp.data
+            case _:
+                raise unexpected_status_error(method, redirect_url, resp)
 
     @override
     def exists(self, url: str) -> bool:
         # Docstring inherited.
-        retry_policy = self._make_retry_policy()
-        for attempt in retry_policy:
-            # Send a HEAD request which, unlike PROPFIND, does not require
-            # parsing of the response.
-            resp = self._head(url)
-            match resp.status:
-                case HTTPStatus.OK:
-                    return True
-                case HTTPStatus.NOT_FOUND:
-                    return False
-                case _:
-                    # This is an unexpected status code. Retry the request.
-                    log.warning(
-                        "Unexpected response status %d %s to request HEAD %s [attempt %d/%d]%s",
-                        resp.status,
-                        resp.reason,
-                        redact_url(url),
-                        attempt,
-                        retry_policy.max_attempts,
-                        ". Retrying..." if not retry_policy.retries_exhausted else "",
-                    )
-                    retry_policy.wait()
 
-        # We exhausted the maximum number of attempts.
-        raise ValueError(
-            f"""Could not get a satisfactory response to request HEAD {redact_url(url)} """
-            f"""after {retry_policy.max_attempts} attempts"""
-        )
+        # Send a HEAD request which, unlike PROPFIND, does not require
+        # parsing of the response body.
+        resp = self._head(url)
+        match resp.status:
+            case HTTPStatus.OK:
+                return True
+            case HTTPStatus.NOT_FOUND:
+                return False
+            case _:
+                raise unexpected_status_error("HEAD", url, resp)
 
 
 class DavClientXrootD(DavClientURLSigner):
