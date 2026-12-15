@@ -10,6 +10,7 @@
 # license that can be found in the LICENSE file.
 
 import concurrent
+import concurrent.futures
 import datetime
 import hashlib
 import io
@@ -22,6 +23,7 @@ import string
 import tempfile
 import time
 import unittest
+import unittest.mock
 import zlib
 from collections.abc import Callable
 from threading import Thread
@@ -47,6 +49,7 @@ from lsst.resources._resourceHandles._davResourceHandle import (
     DavReadResourceHandle,
 )
 from lsst.resources.dav import (
+    DavResourcePath,
     DavResourcePathConfig,
     dav_globals,
 )
@@ -146,7 +149,7 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
             cls.netloc = f"127.0.0.1:{cls.port_number}"
         else:
             cls.skipTest(
-                cls,
+                unittest.TestCase(),
                 "neither WsgiDAVApp is available nor a webDAV test endpoint is configured to test against",
             )
 
@@ -170,13 +173,14 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
 
     def tearDown(self):
         if self.tmpdir:
+            self.tmpdir = cast(DavResourcePath, self.tmpdir)
             self.tmpdir.remove_dir(recursive=True)
 
         super().tearDown()
 
     def test_dav_file_handle(self):
         # Upload a new file with known contents.
-        contents = "These are some \n bytes to read"
+        contents = b"These are some \n bytes to read"
         remote_file = self.tmpdir.join(self._get_file_name())
         self.assertIsNone(remote_file.write(data=contents, overwrite=True))
 
@@ -188,17 +192,16 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
         with remote_file.open("rb") as handle:
             sub_contents = contents[:10]
             handle = cast(DavReadResourceHandle, handle)
-            result = handle.read(len(sub_contents)).decode()
+            result = handle.read(len(sub_contents))
             self.assertEqual(result, sub_contents)
 
             # Verify the position.
             self.assertEqual(handle.tell(), len(sub_contents))
 
-            # Jump back to the beginning and test if reading the whole file
-            # prompts the internal buffer to be read.
+            # Jump back to the beginning and test if reading the whole file.
             handle.seek(0)
             self.assertEqual(handle.tell(), 0)
-            result = handle.read().decode()
+            result = handle.read()
             self.assertEqual(result, contents)
 
             # Check that flush works on read-only handle.
@@ -213,7 +216,7 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
 
             # Check if string methods work.
             result = handle.read()
-            self.assertEqual(result, contents)
+            self.assertEqual(result, contents.decode())
 
             # Check that flush works on read-only handle.
             handle.flush()
@@ -221,6 +224,24 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
         # Verify that write modes invoke the default base method
         with remote_file.open("w") as handle:
             self.assertIsInstance(handle, io.StringIO)
+
+        # Verify that a handle of an empty file works as expected
+        empty_file = self.tmpdir.join(self._get_file_name())
+        self.assertIsNone(empty_file.write(data=b"", overwrite=True))
+        with empty_file.open("rb") as handle:
+            self.assertIsInstance(handle, DavReadResourceHandle)
+            self.assertEqual(0, len(handle.read()))
+
+        # Verify that reading beyond the size of an empty file handle
+        # returns consistent results.
+        with empty_file.open("rb") as handle:
+            handle.seek(1234)
+            self.assertEqual(handle.read(), b"")
+
+        # Verify that seeking to a negative position raises
+        with self.assertRaises(ValueError):
+            with empty_file.open() as handle:
+                handle.seek(-1234)
 
     def test_dav_mkdir(self):
         # Check creation and deletion of an empty directory
@@ -243,7 +264,7 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
         # Attempting to create a directory at a path where a file exists
         # must raise
         file = self.tmpdir.join(self._get_file_name(), forceDirectory=False)
-        file.write(data=None, overwrite=True)
+        file.write(data=b"", overwrite=True)
         self.assertTrue(file.exists())
 
         existing_file = self.tmpdir.join(file.basename(), forceDirectory=True)
@@ -287,7 +308,7 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
 
         with open(original_file, "rb") as file:
             remote_file = self.tmpdir.join(self._get_file_name())
-            self.assertIsNone(remote_file.write(data=file, overwrite=True))
+            self.assertIsNone(remote_file.write(data=file.read(), overwrite=True))
             self.assertTrue(remote_file.exists())
             remote_file_size = remote_file.size()
             self.assertEqual(remote_file_size, original_file_size)
@@ -394,14 +415,20 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
             source_file = ResourcePath(local_file)
             target_file.transfer_from(source_file, transfer="move", overwrite=False)
 
+        # Transfer an inexistent remote file must raise
+        with self.assertRaises(FileNotFoundError):
+            inexistent_file = self.tmpdir.join("does-not-exist")
+            target_file = self.tmpdir.join("target")
+            target_file.transfer_from(inexistent_file, transfer="copy", overwrite=True)
+
     def test_dav_handle(self):
         # Resource handle must succeed
         remote_file = self.tmpdir.join(self._get_file_name())
-        data = "abcdefghi"
+        data = b"abcdefghi"
         self.assertIsNone(remote_file.write(data, overwrite=True))
         with remote_file.open("rb") as handle:
             handle.seek(1)
-            self.assertEqual(handle.read(4).decode("utf-8"), data[1:5])
+            self.assertEqual(handle.read(4), data[1:5])
 
         # Ensure that reading the whole file content through a handle works
         with remote_file.open("rb") as handle:
@@ -409,11 +436,11 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
             self.assertEqual(remote_file.size(), len(content))
 
             handle.seek(1)
-            self.assertEqual(handle.read(4).decode("utf-8"), data[1:5])
+            self.assertEqual(handle.read(4), data[1:5])
 
         # Upload a multi-megabyte file and ensure a partial read succeeds
         data = io.BytesIO(b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09" * self.MEGABYTE)
-        self.assertIsNone(remote_file.write(data, overwrite=True))
+        self.assertIsNone(remote_file.write(data.read(), overwrite=True))
         file_size: int = remote_file.size()
         file_offset: int = random.randint(self.MEGABYTE, file_size)
         bytes_to_read: int = random.randint(self.MEGABYTE // 2, self.MEGABYTE)
@@ -429,6 +456,8 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
             offset = random.randint(file_size // 3, file_size // 2)
 
             # Check the returned read count is as expected
+            self.assertIsInstance(handle, DavReadResourceHandle)
+            handle = cast(DavReadResourceHandle, handle)
             handle.seek(offset)
             count = handle.readinto(buffer)
             self.assertEqual(count, len(buffer))
@@ -438,7 +467,7 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
             self.assertTrue(handle.read(count) == buffer)
 
     def test_dav_repeated_write(self):
-        data = io.BytesIO(b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09" * self.MEGABYTE)
+        data = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09" * self.MEGABYTE
         remote_file = self.tmpdir.join(self._get_file_name())
 
         # Consecutive writes to the same file must succeed. It was noticed
@@ -456,7 +485,7 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
         local_file, file_size = self._generate_file()
         with open(local_file, "rb") as f:
             remote_file = self.tmpdir.join(self._get_file_name())
-            self.assertIsNone(remote_file.write(f, overwrite=True))
+            self.assertIsNone(remote_file.write(f.read(), overwrite=True))
 
         self.assertTrue(remote_file.exists())
         self.assertEqual(remote_file.size(), file_size)
@@ -472,7 +501,7 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
         self.assertTrue(subdir.exists())
         with open(local_file, "rb") as f:
             remote_file = subdir.join("file_to_remove")
-            remote_file.write(f, overwrite=True)
+            remote_file.write(f.read(), overwrite=True)
             self.assertTrue(remote_file.exists())
             self.assertEqual(remote_file.size(), file_size)
 
@@ -488,6 +517,7 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
             self.assertTrue(subdir.exists())
             self.assertTrue(subdir.isdir())
 
+        top = cast(DavResourcePath, top)
         top.remove_dir(recursive=True)
         self.assertFalse(top.exists())
 
@@ -527,7 +557,7 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
         self.assertTrue(fsys.isfile(path))
         self.assertFalse(fsys.isdir(path))
         self.assertEqual(fsys.size(path), remote_file.size())
-        self.assertEqual(remote_file._stat().last_modified, fsys.modified(path))
+        self.assertEqual(fsys.modified(path), remote_file.get_info().last_modified)
 
         info = fsys.info(path)
         self.assertTrue(info["name"], path)
@@ -578,8 +608,8 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
 
         try:
             import numpy as np
-            import pyarrow as pa  # type: ignore
-            import pyarrow.parquet as pq  # type: ignore
+            import pyarrow as pa
+            import pyarrow.parquet as pq
 
             # Create a local parquet file and upload it. Ensure it is bigger
             # than the default buffer size so that it is not entirely
@@ -597,7 +627,7 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
 
             remote_file = self.tmpdir.join("file.parquet")
             with open(local_file, "rb") as file:
-                remote_file.write(file, overwrite=True)
+                remote_file.write(file.read(), overwrite=True)
 
             self.assertTrue(remote_file.exists())
             self.assertEqual(remote_file.size(), local_file_size)
@@ -645,7 +675,7 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
         # Upload the zip file to the server
         with open(zip_file_name, mode="rb") as file:
             remote_zip_file = self.tmpdir.join("example.zip")
-            self.assertIsNone(remote_zip_file.write(file, overwrite=True))
+            self.assertIsNone(remote_zip_file.write(file.read(), overwrite=True))
             self.assertEqual(os.stat(zip_file_name).st_size, remote_zip_file.size())
 
         # Read the zip file back and check its contents.
@@ -689,7 +719,7 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
             self.assertEqual(member_digest, local_file_digest)
 
     def test_dav_get_info(self):
-        # Missing resources now raise instead of returning a partial dict.
+        # Missing resources must raise
         subdir = self.tmpdir.join("inexistent", forceDirectory=True)
         with self.assertRaises(FileNotFoundError):
             subdir.get_info()
@@ -704,8 +734,10 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
         self.assertFalse(metadata.is_file)
         self.assertEqual(metadata.size, 0)
         self.assertEqual(len(metadata.checksums), 0)
-        self.assertEqual(metadata.last_modified.tzinfo, datetime.UTC)
-        self.assertEqual(metadata.last_modified, subdir._stat().last_modified)
+        self.assertIsNotNone(metadata.last_modified)
+        if metadata.last_modified is not None:  # To keep ty appeased
+            self.assertIsInstance(metadata.last_modified, datetime.datetime)
+            self.assertEqual(metadata.last_modified.tzinfo, datetime.UTC)
 
         # Retrieve and check metadata details about existing file
         local_file, local_file_size = self._generate_file()
@@ -716,15 +748,17 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
 
         remote_file = self.tmpdir.join("example.data")
         with open(local_file, mode="rb") as file:
-            self.assertIsNone(remote_file.write(file, overwrite=True))
+            self.assertIsNone(remote_file.write(file.read(), overwrite=True))
             self.assertEqual(os.stat(local_file).st_size, remote_file.size())
 
         metadata = remote_file.get_info()
         self.assertIsInstance(metadata, ResourceInfo)
         self.assertTrue(metadata.is_file)
         self.assertEqual(metadata.size, local_file_size)
-        self.assertEqual(metadata.last_modified.tzinfo, datetime.UTC)
-        self.assertEqual(metadata.last_modified, remote_file._stat().last_modified)
+        self.assertIsNotNone(metadata.last_modified)
+        if metadata.last_modified is not None:  # To keep ty appeased
+            self.assertIsInstance(metadata.last_modified, datetime.datetime)
+            self.assertEqual(metadata.last_modified.tzinfo, datetime.UTC)
 
         checksums = metadata.checksums
         if "md5" in checksums:
@@ -759,6 +793,9 @@ class DavReadWriteTestCase(GenericReadWriteTestCase, unittest.TestCase):
             Boolean function which returns True when the server should be
             stopped.
         """
+        if WsgiDAVApp is None:
+            return
+
         try:
             # Start the wsgi server in a separate thread
             config = {
