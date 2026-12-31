@@ -169,6 +169,76 @@ class S3ReadWriteTestCaseBase(GenericReadWriteTestCase):
             with self.assertRaises(FileNotFoundError):
                 handle.read()
 
+    def _unfinished_uploads(self) -> int:
+        response = boto3.client("s3").list_multipart_uploads(Bucket=self.bucket)
+        return len(response.get("Uploads", []))
+
+    def test_handle_small_file(self):
+        """A file that is too small for a multipart upload starts none."""
+        for mode, content in (("wb", b"small"), ("w", "small")):
+            remote = self.root_uri.join(f"small_{mode}.dat")
+            with remote.open(mode) as handle:
+                handle.write(content)
+            self.assertEqual(remote.read(), b"small")
+        self.assertEqual(self._unfinished_uploads(), 0)
+
+    def test_handle_exception(self):
+        """An error in the with block does not leave an incomplete file."""
+        for mode, unit in (("wb", b"a"), ("w", "a")):
+            for size in (10, 6 * 1024 * 1024):
+                with self.subTest(mode=mode, size=size):
+                    remote = self.root_uri.join(f"incomplete_{mode}_{size}.dat")
+                    with self.assertRaises(ZeroDivisionError):
+                        with remote.open(mode) as handle:
+                            handle.write(size * unit)
+                            handle.flush()
+                            raise ZeroDivisionError()
+                    self.assertFalse(remote.exists())
+        self.assertEqual(self._unfinished_uploads(), 0)
+
+    def test_handle_exception_after_close(self):
+        """An error after the handle was closed in the with block is not
+        replaced by another one.
+        """
+        remote = self.root_uri.join("closed.txt")
+        for mode in ("w", "r", "wb", "rb"):
+            with self.subTest(mode=mode):
+                with self.assertRaises(KeyError):
+                    with remote.open(mode) as handle:
+                        if "w" in mode:
+                            handle.write(b"text" if "b" in mode else "text")
+                        handle.close()
+                        raise KeyError("problem")
+                self.assertEqual(remote.read(), b"text")
+
+    def test_handle_large_text(self):
+        """Text that needs a multipart upload is written once."""
+        remote = self.root_uri.join("large.txt")
+        text = 6 * 1024 * 1024 * "a"
+        with remote.open("w") as handle:
+            handle.write(text)
+            handle.flush()
+        self.assertEqual(remote.read(), text.encode())
+
+    def test_handle_position_after_flush(self):
+        """The position counts from the start of the file, also after a part
+        was uploaded.
+        """
+        remote = self.root_uri.join("position.dat")
+        size = 6 * 1024 * 1024
+        with remote.open("wb") as handle:
+            for i in range(1, 4):
+                handle.write(size * b"a")
+                handle.flush()
+                self.assertEqual(handle.tell(), i * size)
+            handle.write(b"bcd")
+            self.assertEqual(handle.tell(), 3 * size + 3)
+            self.assertEqual(handle.seek(-2, os.SEEK_CUR), 3 * size + 1)
+            handle.write(b"e")
+            with self.assertRaises(OSError):
+                handle.seek(-3, os.SEEK_CUR)
+        self.assertEqual(remote.read(), 3 * size * b"a" + b"bed")
+
     def test_url_signing(self):
         self._test_url_signing_case("url-signing-test.txt", b"test123")
         # A zero byte presigned S3 HTTP URL is a weird edge case, because we
