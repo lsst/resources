@@ -395,6 +395,25 @@ class BulkOperationTestCase(unittest.TestCase):
             undo()
         self.assertFalse(any(dest.exists() for dest in destinations))
 
+    def test_copy_without_overwrite_registers_undo_action(self) -> None:
+        (source,) = self._make_files("c", 1)
+        destination = self.tmpdir.join("undo_copy.txt")
+        transaction = _RecordingTransaction()
+
+        destination.transfer_from(source, transfer="copy", overwrite=False, transaction=transaction)
+        self.assertTrue(destination.exists())
+        for undo in transaction.undone:
+            undo()
+        self.assertFalse(destination.exists())
+
+        # A file that was there before must not be removed by the undo.
+        destination.write(b"in the way")
+        transaction = _RecordingTransaction()
+        with self.assertRaises(FileExistsError):
+            destination.transfer_from(source, transfer="copy", overwrite=False, transaction=transaction)
+        self.assertEqual(transaction.undone, [])
+        self.assertEqual(destination.read(), b"in the way")
+
 
 class _RecordingTransaction:
     """Transaction that collects the undo actions registered against it."""
