@@ -166,6 +166,10 @@ class HttpReadResourceHandle(BaseResourceHandle[bytes]):
             # At EOF so always return an empty byte string.
             return b""
 
+        if size == 0:
+            # There is no byte range for this.
+            return b""
+
         # branch for if the complete file has been read before
         if self._completeBuffer is not None:
             result = self._completeBuffer.read(size)

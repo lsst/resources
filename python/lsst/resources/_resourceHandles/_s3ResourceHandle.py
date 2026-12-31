@@ -290,6 +290,8 @@ class S3ResourceHandle(BaseResourceHandle[bytes]):
     def read(self, size: int = -1) -> bytes:
         if not self.readable():
             raise OSError("S3 ResourceHandle is not readable")
+        if size == 0:
+            return b""
         # If the object is rw, then read from the internal io buffer
         if "+" in self._mode:
             self._buffer.seek(self._position)

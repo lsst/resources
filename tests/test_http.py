@@ -1275,6 +1275,17 @@ class HttpReadHandleTestCase(unittest.TestCase):
         with ResourcePath(self.url).open("rb") as handle:
             self._check(handle)
 
+    @responses.activate
+    def test_read_zero(self):
+        # A server ignores a range that ends before it starts.
+        whole = (200, {"Accept-Ranges": "bytes"}, self.body)
+        self._serve(ranged=lambda first, last: whole if last < first else None)
+        with ResourcePath(self.url).open("rb") as handle:
+            handle.seek(10)
+            self.assertEqual(handle.read(0), b"")
+            self.assertEqual(handle.tell(), 10)
+            self.assertEqual(handle.read(2), self.body[10:12])
+
 
 class HttpResourcePathConfigTestCase(unittest.TestCase):
     """Test for the HttpResourcePathConfig class."""

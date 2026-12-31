@@ -279,6 +279,16 @@ class S3ReadWriteTestCaseBase(GenericReadWriteTestCase):
         with get_path.open("rb") as fd:
             self.assertEqual(fd.read(), test_data)
 
+    def test_handle_read_zero(self):
+        """Asking for no bytes returns none and does not move."""
+        remote = self.root_uri.join("zero.dat")
+        remote.write(b"0123456789")
+        with remote.open("rb") as handle:
+            handle.seek(4)
+            self.assertEqual(handle.read(0), b"")
+            self.assertEqual(handle.tell(), 4)
+            self.assertEqual(handle.read(2), b"45")
+
     def test_nonexistent_presigned_url(self):
         s3_path = self.root_uri.join("this-is-a-missing-file.txt")
         get_url = s3_path.generate_presigned_get_url(expiration_time_seconds=3600)
