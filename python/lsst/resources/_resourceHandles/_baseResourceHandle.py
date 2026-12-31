@@ -176,7 +176,7 @@ class BaseResourceHandle(ABC, ResourceHandleProtocol[U]):
     def __exit__(
         self,
         exc_type: type[BaseException] | None,
-        exc_bal: BaseException | None,
+        exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> bool | None:
         self.close()

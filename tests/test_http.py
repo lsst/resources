@@ -1225,6 +1225,68 @@ class HttpParallelDownloadTestCase(unittest.TestCase):
         self.assertEqual(len(backend_ranges), 3)
 
 
+class HttpReadHandleTestCase(unittest.TestCase):
+    """Test reading parts of a file through an open handle."""
+
+    url = "http://files.test/data.dat"
+    body = bytes(range(64))
+
+    def setUp(self):
+        _get_dav_and_server_headers.cache_clear()
+
+    def _serve(self, **kwargs):
+        size = str(len(self.body))
+        responses.add(responses.OPTIONS, "http://files.test/", status=200)
+        responses.add(
+            responses.HEAD, self.url, headers={"Accept-Ranges": "bytes", "Content-Length": size}, status=200
+        )
+        responses.add_callback(responses.GET, self.url, callback=_range_server(self.body, **kwargs))
+
+    def _check(self, handle):
+        """Read from positions given in each of the possible ways."""
+        self.assertEqual(handle.seek(10), 10)
+        self.assertEqual(handle.read(4), self.body[10:14])
+        self.assertEqual(handle.seek(5, os.SEEK_CUR), 19)
+        self.assertEqual(handle.read(4), self.body[19:23])
+        self.assertEqual(handle.seek(-4, os.SEEK_END), 60)
+        self.assertEqual(handle.read(), self.body[60:])
+        self.assertEqual(handle.tell(), 64)
+
+    @responses.activate
+    def test_seek(self):
+        self._serve()
+        with ResourcePath(self.url).open("rb") as handle:
+            self._check(handle)
+
+    @responses.activate
+    def test_seek_after_full_read(self):
+        self._serve()
+        with ResourcePath(self.url).open("rb") as handle:
+            self.assertEqual(handle.read(), self.body)
+            self._check(handle)
+
+    @responses.activate
+    def test_range_ignored(self):
+        # A server or proxy can announce ranges and still send the whole file.
+        self._serve(
+            first=(200, {}, self.body),
+            ranged=lambda first, last: (200, {"Accept-Ranges": "bytes"}, self.body),
+        )
+        with ResourcePath(self.url).open("rb") as handle:
+            self._check(handle)
+
+    @responses.activate
+    def test_read_zero(self):
+        # A server ignores a range that ends before it starts.
+        whole = (200, {"Accept-Ranges": "bytes"}, self.body)
+        self._serve(ranged=lambda first, last: whole if last < first else None)
+        with ResourcePath(self.url).open("rb") as handle:
+            handle.seek(10)
+            self.assertEqual(handle.read(0), b"")
+            self.assertEqual(handle.tell(), 10)
+            self.assertEqual(handle.read(2), self.body[10:12])
+
+
 class HttpResourcePathConfigTestCase(unittest.TestCase):
     """Test for the HttpResourcePathConfig class."""
 

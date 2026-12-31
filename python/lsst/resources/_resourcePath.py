@@ -1033,11 +1033,22 @@ class ResourcePath:  # numpydoc ignore=PR02
             the batch from being checked.
         """
         results: dict[ResourcePath, bool] = {}
+        failures: list[tuple[ResourcePath, Exception]] = []
         for uri in uris:
             try:
                 results[uri] = uri.exists()
-            except Exception:
+            except Exception as e:
                 results[uri] = False
+                failures.append((uri, e))
+        if failures:
+            uri, error = failures[0]
+            log.warning(
+                "Existence check failed for %d of %d resources, now treated as missing. First was %s: %s",
+                len(failures),
+                len(uris),
+                uri,
+                error,
+            )
         return results
 
     @classmethod

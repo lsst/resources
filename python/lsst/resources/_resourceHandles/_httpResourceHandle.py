@@ -140,7 +140,7 @@ class HttpReadResourceHandle(BaseResourceHandle[bytes]):
 
         # handle if the complete file has be read already
         if self._completeBuffer is not None:
-            self._completeBuffer.seek(self._current_position, whence)
+            self._completeBuffer.seek(self._current_position)
         return self._current_position
 
     def seekable(self) -> bool:
@@ -164,6 +164,10 @@ class HttpReadResourceHandle(BaseResourceHandle[bytes]):
     def read(self, size: int = -1) -> bytes:
         if self._eof:
             # At EOF so always return an empty byte string.
+            return b""
+
+        if size == 0:
+            # There is no byte range for this.
             return b""
 
         # branch for if the complete file has been read before
@@ -262,6 +266,14 @@ class HttpReadResourceHandle(BaseResourceHandle[bytes]):
             raise FileNotFoundError(
                 f"Unable to read resource {self._url}, or bytes are out of range; status code: {code}"
             )
+
+        if code == requests.codes.ok:
+            # The server ignored the range and sent the whole file.
+            self._completeBuffer = io.BytesIO(range_resp.content)
+            self._completeBuffer.seek(self._current_position)
+            result = self._completeBuffer.read(size)
+            self._current_position += len(result)
+            return result
 
         # The response header should tell us the total number of bytes
         # in the file and also the current position we have got to in the

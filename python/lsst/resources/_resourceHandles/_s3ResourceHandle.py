@@ -16,7 +16,8 @@ __all__ = ("S3ResourceHandle",)
 import logging
 from collections.abc import Iterable, Mapping
 from io import SEEK_CUR, SEEK_END, SEEK_SET, BytesIO, UnsupportedOperation
-from typing import TYPE_CHECKING
+from types import TracebackType
+from typing import TYPE_CHECKING, Any
 
 from botocore.exceptions import ClientError
 
@@ -89,7 +90,8 @@ class S3ResourceHandle(BaseResourceHandle[bytes]):
         self._total_size = -1  # Unknown size.
         if {"w", "a", "x", "+"} & set(self._mode):
             self._writable = True
-            self._multiPartUpload = self._client.create_multipart_upload(Bucket=self._bucket, Key=self._key)
+            # Made for the first part, because small files do not need it.
+            self._multiPartUpload: dict[str, Any] | None = None
             self._partNo = 1
             self._parts: list[Mapping] = []
             # Below is a workaround for append mode. It basically must read in
@@ -126,11 +128,20 @@ class S3ResourceHandle(BaseResourceHandle[bytes]):
     def tell(self) -> int:
         return self._position
 
+    def _update_position(self) -> None:
+        # The buffer starts at the end of the parts that were uploaded.
+        self._position = (self._last_flush_position or 0) + self._buffer.tell()
+
     @backoff.on_exception(backoff.expo, all_retryable_errors, max_time=max_retry_time)
     def close(self) -> None:
+        if self.closed:
+            # A text wrapper closes this handle before the context manager
+            # does.
+            return
         if self.writable():
             # decide if this is a multipart upload
             if self._parts:
+                assert self._multiPartUpload is not None  # For mypy.
                 # indicate that the object is in closing status
                 self._closed = CloseStatus.CLOSING
                 self.flush()
@@ -146,6 +157,22 @@ class S3ResourceHandle(BaseResourceHandle[bytes]):
                 with time_this(self._log, msg="Write to %s", args=(self,)):
                     self._client.put_object(Bucket=self._bucket, Key=self._key, Body=self._buffer.getvalue())
         self._closed = CloseStatus.CLOSED
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool | None:
+        if exc_type is not None and self.writable():
+            # Do not make an object with only a part of the content.
+            if self._multiPartUpload is not None:
+                self._client.abort_multipart_upload(
+                    Bucket=self._bucket, Key=self._key, UploadId=self._multiPartUpload["UploadId"]
+                )
+            self._closed = CloseStatus.CLOSED
+            return None
+        return super().__exit__(exc_type, exc_val, exc_tb)
 
     @property
     def closed(self) -> bool:
@@ -171,7 +198,7 @@ class S3ResourceHandle(BaseResourceHandle[bytes]):
             # Return until the buffer is big enough.
             return
         # nothing to write, don't create an empty upload
-        if self.tell() == 0:
+        if self._buffer.getbuffer().nbytes == 0:
             return
         with time_this(
             self._log,
@@ -181,6 +208,10 @@ class S3ResourceHandle(BaseResourceHandle[bytes]):
                 self,
             ),
         ):
+            if self._multiPartUpload is None:
+                self._multiPartUpload = self._client.create_multipart_upload(
+                    Bucket=self._bucket, Key=self._key
+                )
             response = self._client.upload_part(
                 Body=self._buffer.getvalue(),
                 Bucket=self._bucket,
@@ -220,12 +251,12 @@ class S3ResourceHandle(BaseResourceHandle[bytes]):
                     offset -= self._last_flush_position
                     if offset < 0:
                         raise OSError("S3 ResourceHandle can not seek prior to already flushed positions")
-                if whence == SEEK_CUR and (self.tell() - self._last_flush_position) < 0:
+                if whence == SEEK_CUR and (self.tell() + offset) < self._last_flush_position:
                     raise OSError("S3 ResourceHandle can not seek prior to already flushed positions")
                 if whence == SEEK_END:
                     raise OSError("S3 ResourceHandle can not seek referencing the end of the resource")
             self._buffer.seek(offset, whence)
-            self._position = self._buffer.tell()
+            self._update_position()
         else:
             if whence == SEEK_SET:
                 self._position = offset
@@ -251,7 +282,7 @@ class S3ResourceHandle(BaseResourceHandle[bytes]):
     def writelines(self, lines: Iterable[bytes]) -> None:
         if self.writable():
             self._buffer.writelines(lines)
-            self._position = self._buffer.tell()
+            self._update_position()
         else:
             raise OSError("S3 ResourceHandle is not writable")
 
@@ -259,6 +290,8 @@ class S3ResourceHandle(BaseResourceHandle[bytes]):
     def read(self, size: int = -1) -> bytes:
         if not self.readable():
             raise OSError("S3 ResourceHandle is not readable")
+        if size == 0:
+            return b""
         # If the object is rw, then read from the internal io buffer
         if "+" in self._mode:
             self._buffer.seek(self._position)
@@ -295,7 +328,7 @@ class S3ResourceHandle(BaseResourceHandle[bytes]):
     def write(self, b: bytes) -> int:
         if self.writable():
             result = self._buffer.write(b)
-            self._position = self._buffer.tell()
+            self._update_position()
             return result
         else:
             raise OSError("S3 ResourceHandle is not writable")

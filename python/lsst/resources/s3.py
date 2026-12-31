@@ -776,8 +776,16 @@ class S3ResourcePath(ResourcePath):
                     encoding = sys.getdefaultencoding()
                 # cast because the protocol is compatible, but does not have
                 # BytesIO in the inheritance tree
-                with io.TextIOWrapper(cast(io.BytesIO, handle), encoding=encoding, write_through=True) as sub:
+                sub = io.TextIOWrapper(cast(io.BytesIO, handle), encoding=encoding, write_through=True)
+                try:
                     yield sub
+                except BaseException:
+                    # Closing the wrapper would close the handle as if the
+                    # content was complete.
+                    if not sub.closed:
+                        sub.detach()
+                    raise
+                sub.close()
 
     def generate_presigned_get_url(self, *, expiration_time_seconds: int) -> str:
         # Docstring inherited

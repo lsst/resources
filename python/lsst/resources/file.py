@@ -402,15 +402,15 @@ class FileResourcePath(ResourcePath):
                             f"Another process is writing to '{self}'."
                             f" Transfer from {src} cannot be completed."
                         )
-                    with transaction.undoWith(f"copy from {local_src}", os.remove, temp_path):
+                    # Use link/remove to atomically and exclusively move the
+                    # file into place (only one concurrent linker can win).
+                    try:
                         # Make sure file is writable, no matter the umask.
                         st = os.stat(temp_path)
                         os.chmod(temp_path, st.st_mode | stat.S_IWUSR)
                         shutil.copy(local_src, temp_path)
-                    # Use link/remove to atomically and exclusively move the
-                    # file into place (only one concurrent linker can win).
-                    try:
-                        os.link(temp_path, newFullPath)
+                        with transaction.undoWith(f"copy from {local_src}", os.remove, newFullPath):
+                            os.link(temp_path, newFullPath)
                     except FileExistsError:
                         raise FileExistsError(
                             f"Another process wrote to '{self}'. Transfer from {src} cannot be completed."

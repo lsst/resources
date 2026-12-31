@@ -338,7 +338,13 @@ class BulkOperationTestCase(unittest.TestCase):
             return real_exists(self)
 
         with unittest.mock.patch.object(FileResourcePath, "exists", flaky):
-            results = ResourcePath.mexists(uris)
+            with self.assertLogs("lsst.resources", level="WARNING") as cm:
+                results = ResourcePath.mexists(uris)
+
+        # The failure is not silent.
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn(uris[1].basename(), cm.output[0])
+        self.assertIn("cannot stat", cm.output[0])
 
         # The failure is reported as absent and the rest are still checked.
         self.assertFalse(results[uris[1]])
@@ -388,6 +394,25 @@ class BulkOperationTestCase(unittest.TestCase):
         for undo in transaction.undone:
             undo()
         self.assertFalse(any(dest.exists() for dest in destinations))
+
+    def test_copy_without_overwrite_registers_undo_action(self) -> None:
+        (source,) = self._make_files("c", 1)
+        destination = self.tmpdir.join("undo_copy.txt")
+        transaction = _RecordingTransaction()
+
+        destination.transfer_from(source, transfer="copy", overwrite=False, transaction=transaction)
+        self.assertTrue(destination.exists())
+        for undo in transaction.undone:
+            undo()
+        self.assertFalse(destination.exists())
+
+        # A file that was there before must not be removed by the undo.
+        destination.write(b"in the way")
+        transaction = _RecordingTransaction()
+        with self.assertRaises(FileExistsError):
+            destination.transfer_from(source, transfer="copy", overwrite=False, transaction=transaction)
+        self.assertEqual(transaction.undone, [])
+        self.assertEqual(destination.read(), b"in the way")
 
 
 class _RecordingTransaction:
