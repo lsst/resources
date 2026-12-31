@@ -1,0 +1,6 @@
+* ``ResourcePath.mexists`` logs a warning if it reports resources as missing because the check failed.
+* Handles for HTTP resources return the right bytes after a relative seek, and if the server ignores the range of a request.
+* An exception in the ``with`` block of an S3 write handle no longer leaves an incomplete object, and small files no longer leave an unfinished multipart upload.
+  ``tell`` is right after a flush, and text handles can write more than 5 MiB.
+* A copy to a local file with ``overwrite=False`` is undone if the transaction fails.
+* ``read(0)`` returns nothing for S3 and HTTP handles.
