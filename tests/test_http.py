@@ -1265,6 +1265,16 @@ class HttpReadHandleTestCase(unittest.TestCase):
             self.assertEqual(handle.read(), self.body)
             self._check(handle)
 
+    @responses.activate
+    def test_range_ignored(self):
+        # A server or proxy can announce ranges and still send the whole file.
+        self._serve(
+            first=(200, {}, self.body),
+            ranged=lambda first, last: (200, {"Accept-Ranges": "bytes"}, self.body),
+        )
+        with ResourcePath(self.url).open("rb") as handle:
+            self._check(handle)
+
 
 class HttpResourcePathConfigTestCase(unittest.TestCase):
     """Test for the HttpResourcePathConfig class."""

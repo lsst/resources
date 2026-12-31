@@ -263,6 +263,14 @@ class HttpReadResourceHandle(BaseResourceHandle[bytes]):
                 f"Unable to read resource {self._url}, or bytes are out of range; status code: {code}"
             )
 
+        if code == requests.codes.ok:
+            # The server ignored the range and sent the whole file.
+            self._completeBuffer = io.BytesIO(range_resp.content)
+            self._completeBuffer.seek(self._current_position)
+            result = self._completeBuffer.read(size)
+            self._current_position += len(result)
+            return result
+
         # The response header should tell us the total number of bytes
         # in the file and also the current position we have got to in the
         # server.
