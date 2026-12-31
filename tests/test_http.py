@@ -1225,6 +1225,47 @@ class HttpParallelDownloadTestCase(unittest.TestCase):
         self.assertEqual(len(backend_ranges), 3)
 
 
+class HttpReadHandleTestCase(unittest.TestCase):
+    """Test reading parts of a file through an open handle."""
+
+    url = "http://files.test/data.dat"
+    body = bytes(range(64))
+
+    def setUp(self):
+        _get_dav_and_server_headers.cache_clear()
+
+    def _serve(self, **kwargs):
+        size = str(len(self.body))
+        responses.add(responses.OPTIONS, "http://files.test/", status=200)
+        responses.add(
+            responses.HEAD, self.url, headers={"Accept-Ranges": "bytes", "Content-Length": size}, status=200
+        )
+        responses.add_callback(responses.GET, self.url, callback=_range_server(self.body, **kwargs))
+
+    def _check(self, handle):
+        """Read from positions given in each of the possible ways."""
+        self.assertEqual(handle.seek(10), 10)
+        self.assertEqual(handle.read(4), self.body[10:14])
+        self.assertEqual(handle.seek(5, os.SEEK_CUR), 19)
+        self.assertEqual(handle.read(4), self.body[19:23])
+        self.assertEqual(handle.seek(-4, os.SEEK_END), 60)
+        self.assertEqual(handle.read(), self.body[60:])
+        self.assertEqual(handle.tell(), 64)
+
+    @responses.activate
+    def test_seek(self):
+        self._serve()
+        with ResourcePath(self.url).open("rb") as handle:
+            self._check(handle)
+
+    @responses.activate
+    def test_seek_after_full_read(self):
+        self._serve()
+        with ResourcePath(self.url).open("rb") as handle:
+            self.assertEqual(handle.read(), self.body)
+            self._check(handle)
+
+
 class HttpResourcePathConfigTestCase(unittest.TestCase):
     """Test for the HttpResourcePathConfig class."""
 

@@ -140,7 +140,7 @@ class HttpReadResourceHandle(BaseResourceHandle[bytes]):
 
         # handle if the complete file has be read already
         if self._completeBuffer is not None:
-            self._completeBuffer.seek(self._current_position, whence)
+            self._completeBuffer.seek(self._current_position)
         return self._current_position
 
     def seekable(self) -> bool:
