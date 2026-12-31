@@ -338,7 +338,13 @@ class BulkOperationTestCase(unittest.TestCase):
             return real_exists(self)
 
         with unittest.mock.patch.object(FileResourcePath, "exists", flaky):
-            results = ResourcePath.mexists(uris)
+            with self.assertLogs("lsst.resources", level="WARNING") as cm:
+                results = ResourcePath.mexists(uris)
+
+        # The failure is not silent.
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn(uris[1].basename(), cm.output[0])
+        self.assertIn("cannot stat", cm.output[0])
 
         # The failure is reported as absent and the rest are still checked.
         self.assertFalse(results[uris[1]])
